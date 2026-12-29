@@ -6,7 +6,14 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { parsePublicKey, whatsNew } from "./latest-json.mjs";
 
-const TAG = /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+// The MSI installer for Windows takes nothing but one number after a hyphen.
+const TAG = /^v\d+\.\d+\.\d+(?:-(0|[1-9]\d*))?$/;
+const MAX_PRERELEASE = 65535;
+
+function isReleaseTag(tag) {
+  const match = TAG.exec(tag);
+  return match !== null && Number(match[1] ?? 0) <= MAX_PRERELEASE;
+}
 
 /** The version in the [package] section. */
 function cargoVersion(cargoToml) {
@@ -19,8 +26,8 @@ function cargoVersion(cargoToml) {
  * match the tag, or package.json if there is no tag.
  */
 export function checkVersions({ tag, packageJson, cargoToml, tauriConf }) {
-  if (tag !== undefined && !TAG.test(tag)) {
-    return [`${JSON.stringify(tag)} is not a release tag like v0.4.0 or v0.5.0-beta.1`];
+  if (tag !== undefined && !isReleaseTag(tag)) {
+    return [`${JSON.stringify(tag)} is not a release tag like v0.4.0 or, for a pre-release, v0.5.0-1`];
   }
   const versions = {
     "package.json": JSON.parse(packageJson).version,
@@ -60,7 +67,7 @@ function main([tag]) {
     cargoToml: readFileSync("src-tauri/Cargo.toml", "utf8"),
     tauriConf,
   });
-  if (tag !== undefined && TAG.test(tag)) problems.push(...checkRelease(tag, tauriConf));
+  if (tag !== undefined && isReleaseTag(tag)) problems.push(...checkRelease(tag, tauriConf));
   for (const problem of problems) console.error(problem);
   if (problems.length > 0) process.exitCode = 1;
   else console.log(tag === undefined ? "The versions match." : `Ready to release ${tag}.`);

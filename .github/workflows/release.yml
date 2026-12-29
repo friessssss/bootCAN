@@ -1,11 +1,14 @@
 # Builds the macOS and Windows apps and publishes a GitHub release whenever a
 # v* tag is pushed, or when run manually with a tag name (the tag is then
 # created on the selected commit when the release is published). Tags
-# containing a hyphen (v0.3.0-alpha) are marked as pre-releases.
+# containing a hyphen (v0.5.0-1) are marked as pre-releases.
 #
 # The release stays an unpublished draft until every build has succeeded and
 # every update file has been checked. Installed copies then find the update
 # through latest.json.
+#
+# Everything that runs here can change what users install. So every action is
+# pinned to a commit, and nothing comes from a cache that other workflows write.
 name: Release
 
 on:
@@ -32,11 +35,11 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
@@ -46,7 +49,7 @@ jobs:
 
       - name: Create the draft release
         id: create
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const { readFileSync } = require('node:fs');
@@ -78,25 +81,33 @@ jobs:
             args: ""
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-          cache: npm
 
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.101.0
           targets: ${{ matrix.target }}
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
 
       - name: Install frontend dependencies
         run: npm ci
+
+      # The tag may be on a commit that CI has not tested.
+      - name: Frontend tests
+        run: npm test
+
+      # The backend tests need its output.
+      - name: Type-check and build frontend
+        run: npm run build
+
+      - name: Backend tests
+        run: cargo test --lib
+        working-directory: src-tauri
 
       - name: Build and upload release assets
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
@@ -134,16 +145,16 @@ jobs:
       TAG: ${{ needs.create-release.outputs.tag }}
       RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
       - name: Download the release files
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const { mkdirSync, writeFileSync } = require('node:fs');
@@ -166,7 +177,7 @@ jobs:
         run: node scripts/latest-json.mjs release-files latest.json
 
       - name: Upload latest.json and publish
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const { readFileSync } = require('node:fs');

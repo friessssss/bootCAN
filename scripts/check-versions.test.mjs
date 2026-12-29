@@ -21,7 +21,8 @@ const files = (npm, cargo = npm, tauri = npm) => ({
 describe("checkVersions", () => {
   it("accepts files that match each other and the tag", () => {
     expect(checkVersions({ tag: "v0.4.0", ...files("0.4.0") })).toEqual([]);
-    expect(checkVersions({ tag: "v0.5.0-beta.1", ...files("0.5.0-beta.1") })).toEqual([]);
+    expect(checkVersions({ tag: "v0.5.0-1", ...files("0.5.0-1") })).toEqual([]);
+    expect(checkVersions({ tag: "v0.5.0-65535", ...files("0.5.0-65535") })).toEqual([]);
     expect(checkVersions(files("0.4.0"))).toEqual([]);
   });
 
@@ -54,7 +55,10 @@ describe("checkVersions", () => {
     expect(checkVersions({ ...files("0.4.0"), cargoToml: cargo })).toEqual([]);
   });
 
-  it.each(["", "0.4.0", "v0.4", "main", "v0.4.0\nx=1", "v0.4.0;id"])(
+  // The Windows MSI installer only takes a single number up to 65535 after the
+  // hyphen, and would fail long after the release was started.
+  const notForMsi = ["v0.5.0-beta.1", "v0.5.0-alpha", "v0.5.0-1.2", "v0.5.0-65536", "v0.5.0-01"];
+  it.each(["", "0.4.0", "v0.4", "main", "v0.4.0\nx=1", "v0.4.0;id", "v0.5.0-", ...notForMsi])(
     "refuses the tag %j",
     (tag) => {
       expect(checkVersions({ tag, ...files("0.4.0") })).toEqual([
