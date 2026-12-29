@@ -1,6 +1,7 @@
 mod commands;
 mod core;
 mod hal;
+mod menu;
 mod setup;
 mod update;
 
@@ -199,6 +200,8 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .menu(menu::build)
+        .on_menu_event(menu::on_event)
         .manage(AppState::default())
         .manage(Updates::default())
         .setup(|app| {

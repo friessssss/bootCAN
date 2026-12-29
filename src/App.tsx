@@ -2,11 +2,11 @@ import { useEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useCanStore } from "./stores/canStore";
 import { keepFiltersApplied } from "./stores/filterSync";
-import { useSetupStore } from "./stores/setupStore";
+import { openSetupFromMenu, useSetupStore } from "./stores/setupStore";
 import { useUpdateStore } from "./stores/updateStore";
 import { MonitorWindow } from "./components/MonitorWindow";
 import { PlotPanel } from "./components/PlotPanel";
-import { CHECK_SETUP_ID, Toolbar } from "./components/Toolbar";
+import { Toolbar, TOOLBAR_ID } from "./components/Toolbar";
 import { NoticeBar } from "./components/NoticeBar";
 import { NetManager } from "./components/NetManager";
 import { FilterPanel } from "./components/FilterPanel";
@@ -27,12 +27,13 @@ function App() {
     checkForUpdate();
   }, [initializeBackend, checkOnLaunch, checkForUpdate]);
   useEffect(() => keepFiltersApplied(), []);
+  useEffect(() => openSetupFromMenu(), []);
 
-  // Leaving setup brings the keyboard back to the button that opens it.
+  // Leaving setup brings the keyboard to the start of the main screen.
   const shownScreen = useRef(screen);
   useEffect(() => {
     if (shownScreen.current === "setup" && screen === "main") {
-      document.getElementById(CHECK_SETUP_ID)?.focus();
+      document.getElementById(TOOLBAR_ID)?.focus();
     }
     shownScreen.current = screen;
   }, [screen]);

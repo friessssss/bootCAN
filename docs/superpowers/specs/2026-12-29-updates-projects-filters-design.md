@@ -68,7 +68,7 @@ Set up this Mac for CAN
 - If everything already works, you see green ticks and one button.
 - No adapter is not an error. You can continue and use the virtual interfaces.
 - "Ready" means the driver works and an adapter was found. It does not claim the bus works, which also depends on bitrate, wiring and termination.
-- Afterwards the same screen is available as **Check setup** from the toolbar. If the driver stops working later, a notice links to it; the screen does not take over again.
+- Afterwards the same screen is available as **Help → Check Setup…** in the menu, not in the toolbar. If the driver stops working later, a notice links to it; the screen does not take over again.
 - It replaces today's silent failure: a missing driver currently looks the same as no adapter.
 
 ### On a Mac

@@ -1,7 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useCanStore, useAnyConnected, type CanState } from "../stores/canStore";
-import { useSetupStore } from "../stores/setupStore";
 import { useUpdateStore } from "../stores/updateStore";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
@@ -12,7 +11,6 @@ import {
   RecordIcon,
   StopIcon,
   FolderOpenIcon,
-  CheckCircleIcon,
   SaveIcon,
 } from "./icons";
 
@@ -24,7 +22,7 @@ const EXPORT_FORMATS: { id: ExportFormat; label: string }[] = [
   { id: "csv", label: "CSV" },
 ];
 
-export const CHECK_SETUP_ID = "check-setup";
+export const TOOLBAR_ID = "toolbar";
 
 export function Toolbar() {
   const {
@@ -63,7 +61,6 @@ export function Toolbar() {
     }))
   );
   const anyConnected = useAnyConnected();
-  const openSetup = useSetupStore((s) => s.openScreen);
   const exportFormat = useCanStore((s) => s.exportFormat);
   const setExportFormat = useCanStore((s) => s.setExportFormat);
 
@@ -134,7 +131,7 @@ export function Toolbar() {
   // Labels go as the window gets narrower, so that everything fits down to the
   // smallest window (1000 px), also with "Update available" shown.
   return (
-    <header className="h-12 px-3 flex items-center gap-2 min-[1200px]:gap-3 bg-can-bg-secondary border-b border-can-border overflow-hidden">
+    <header id={TOOLBAR_ID} tabIndex={-1} className="h-12 px-3 flex items-center gap-2 min-[1200px]:gap-3 bg-can-bg-secondary border-b border-can-border overflow-hidden focus:outline-none">
       {/* Left - Logo & Title */}
       <div className="flex items-center gap-2 shrink-0">
         <img src="/can-icon.svg" alt="CAN" className="w-7 h-7" />
@@ -265,18 +262,10 @@ export function Toolbar() {
         )}
       </div>
 
-      {/* Right - Setup, update & version */}
-      <button
-        id={CHECK_SETUP_ID}
-        onClick={openSetup}
-        className="btn btn-secondary flex items-center gap-1.5 ml-auto shrink-0"
-        title="Check setup: the CAN driver and adapter"
-        aria-label="Check setup"
-      >
-        <CheckCircleIcon className="w-4 h-4" />
-        <span className="hidden min-[1400px]:inline">Check setup</span>
-      </button>
-      <UpdateButtons />
+      {/* Right - Update & version */}
+      <div className="flex items-center gap-2 min-[1200px]:gap-3 ml-auto shrink-0">
+        <UpdateButtons />
+      </div>
     </header>
   );
 }

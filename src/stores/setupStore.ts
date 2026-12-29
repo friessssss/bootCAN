@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-shell";
 import type { DriverInstall, InstallProgress, SetupStatus } from "../types/can";
+import { isDialogOpen } from "../keyboard";
 import { errorText, removeNotices, useCanStore, type Notice } from "./canStore";
 
 /**
@@ -604,3 +605,22 @@ export const useSetupStore = create<SetupState>((set, get) => ({
   },
   hideLicense: () => set({ license: null }),
 }));
+
+/**
+ * Opens the screen when it is chosen in the app's menu, until the returned
+ * function is called. The menu also works while a dialog is open. Leaving the
+ * main screen would then throw away what was typed into it, so nothing happens.
+ */
+export function openSetupFromMenu(): () => void {
+  const listening = listen("open-setup", () => {
+    const { screen, openScreen } = useSetupStore.getState();
+    if (screen !== "main" || isDialogOpen()) return;
+    // Text fields in the page keep what was typed once they lose the focus.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    openScreen();
+  });
+  listening.catch((error) => console.error("Failed to listen to the menu:", error));
+  return () => {
+    listening.then((stop) => stop()).catch(() => {});
+  };
+}

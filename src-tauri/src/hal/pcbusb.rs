@@ -201,7 +201,7 @@ fn library_candidates() -> Vec<Candidate> {
     }]
 }
 
-const INSTALL_HINT: &str = "Click Check setup in the toolbar to install the driver.";
+const INSTALL_HINT: &str = "Choose Help > Check Setup in the menu to install the driver.";
 
 /// Opens one copy and checks that bootCAN can work with it. A rejected copy is
 /// closed again on return.

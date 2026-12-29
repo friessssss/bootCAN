@@ -6,6 +6,11 @@ export interface FocusedElement {
   parentElement: FocusedElement | null;
 }
 
+/** Whether a dialog or an open list covers the page. */
+export function isDialogOpen(): boolean {
+  return document.querySelector('[role="dialog"], .fixed.inset-0') !== null;
+}
+
 const CONTROL_TAGS = new Set([
   "A",
   "AUDIO",
