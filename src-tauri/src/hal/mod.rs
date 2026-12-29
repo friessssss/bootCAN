@@ -1,3 +1,4 @@
+pub mod library_search;
 pub mod traits;
 pub mod virtual_can;
 

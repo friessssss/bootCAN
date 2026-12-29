@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "resources/drivers/macos/macOS_Library_for_PCANUSB_v0.13.1.tar.gz": "drivers/macOS_Library_for_PCANUSB_v0.13.1.tar.gz",
+      "resources/drivers/macos/macOS_Library_for_PCANUSB_v0.13.tar.gz": "drivers/macOS_Library_for_PCANUSB_v0.13.tar.gz"
+    }
+  }
+}

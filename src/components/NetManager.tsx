@@ -5,7 +5,7 @@ import { useCanStore } from "../stores/canStore";
 import type { InterfaceInfo, Net } from "../types/can";
 import { PencilIcon, PlusIcon, TrashIcon, XMarkIcon } from "./icons";
 
-const BITRATES = [
+export const BITRATES = [
   { value: 1_000_000, label: "1 Mbit/s" },
   { value: 800_000, label: "800 kbit/s" },
   { value: 500_000, label: "500 kbit/s" },
@@ -18,6 +18,18 @@ const BITRATES = [
   { value: 20_000, label: "20 kbit/s" },
   { value: 10_000, label: "10 kbit/s" },
 ];
+
+function chooseSymbolFile(): Promise<string | null> {
+  return open({
+    title: "Attach Symbol File",
+    filters: [
+      { name: "Symbol Files", extensions: ["sym", "dbc"] },
+      { name: "PCAN Symbol", extensions: ["sym"] },
+      { name: "DBC", extensions: ["dbc"] },
+    ],
+    multiple: false,
+  });
+}
 
 /**
  * PCAN-style Nets: named bus definitions (name + bitrate + symbol file) that
@@ -35,7 +47,8 @@ export function NetManager() {
   const setActiveNet = useCanStore((s) => s.setActiveNet);
   const connectNet = useCanStore((s) => s.connectNet);
   const disconnectNet = useCanStore((s) => s.disconnectNet);
-  const loadSymbolFile = useCanStore((s) => s.loadSymbolFile);
+  const attachSymbolFile = useCanStore((s) => s.attachSymbolFile);
+  const setNotice = useCanStore((s) => s.setNotice);
   const removeSymbolFile = useCanStore((s) => s.removeSymbolFile);
 
   const assignedIds = new Set(nets.map((n) => n.assignedDeviceId).filter(Boolean));
@@ -48,7 +61,7 @@ export function NetManager() {
           Nets
         </h3>
         <button
-          onClick={addNet}
+          onClick={() => addNet()}
           className="btn btn-secondary h-6 text-xs flex items-center gap-1"
           title="Define a new net"
         >
@@ -78,21 +91,10 @@ export function NetManager() {
           onConnect={() => connectNet(net.id)}
           onDisconnect={() => disconnectNet(net.id)}
           onLoadSymbols={async () => {
-            const filePath = await open({
-              title: "Attach Symbol File",
-              filters: [
-                { name: "Symbol Files", extensions: ["sym", "dbc"] },
-                { name: "PCAN Symbol", extensions: ["sym"] },
-                { name: "DBC", extensions: ["dbc"] },
-              ],
-              multiple: false,
-            });
-            if (filePath && typeof filePath === "string") {
-              try {
-                await loadSymbolFile(net.id, filePath);
-              } catch (e) {
-                console.error("Failed to load symbol file:", e);
-              }
+            try {
+              await attachSymbolFile(net.id, chooseSymbolFile);
+            } catch (error) {
+              setNotice({ kind: "error", text: `Couldn't open the file dialog: ${error}` });
             }
           }}
           onRemoveSymbols={() => removeSymbolFile(net.id)}
@@ -277,7 +279,7 @@ function NetCard({
       </div>
 
       {deviceUnplugged && (
-        <p className="text-xxs text-can-accent-amber">Device unplugged — reconnect it to go online.</p>
+        <p className="text-xxs text-can-accent-amber">Adapter unplugged. Plug it in, then click Connect.</p>
       )}
 
       {/* Symbol file */}
@@ -285,10 +287,11 @@ function NetCard({
         {net.symbolFilePath ? (
           <>
             <span
-              className="truncate text-can-accent-cyan"
+              className={`truncate ${net.symbolsMissing ? "text-can-accent-amber" : "text-can-accent-cyan"}`}
               title={net.symbolFilePath}
             >
-              {net.symbolFilePath.split("/").pop()}
+              {net.symbolFilePath.split(/[\\/]/).pop()}
+              {net.symbolsMissing && " (not loaded)"}
             </span>
             <button
               onClick={(e) => {

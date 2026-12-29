@@ -1,6 +1,6 @@
 [package]
 name = "bootcan"
-version = "0.3.5"
+version = "0.4.0"
 description = "A cross-platform CAN/CAN FD network monitoring and analysis tool"
 authors = ["bootCAN Team"]
 edition = "2021"
@@ -10,12 +10,16 @@ name = "bootcan_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.8", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-shell = "2"
-tauri-plugin-dialog = "2"
+tauri = { version = "2.13", features = [] }
+tauri-plugin-shell = "2.6"
+tauri-plugin-dialog = "2.9"
+# Uses the system's own TLS, like reqwest below. The default, rustls, would be
+# switched on for all of reqwest, and then every download that doesn't first
+# choose a crypto provider panics.
+tauri-plugin-updater = { version = "2.14", default-features = false, features = ["native-tls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -30,6 +34,17 @@ regex = "1"
 rayon = "1"
 crossbeam-channel = "0.5"
 mcap = { version = "0.19", features = ["zstd"] }
+semver = "1"
+sha2 = "0.11"
+# Lists USB devices so adapters are found before their driver is installed
+nusb = "0.2"
+# Download and unpack PEAK's installer. Only used on Windows, but tested on
+# every system. HTTPS comes with the Windows part below.
+reqwest = { version = "0.13", default-features = false }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
+# Does the unpacking for zip, and for the PCBUSB package that comes with bootCAN
+flate2 = "1"
+tempfile = "3"
 
 # PCAN support via dlopen'd PCBUSB/PCANBasic library (Windows/macOS)
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
@@ -37,11 +52,47 @@ libloading = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+# Unpack the PCBUSB package that comes with bootCAN
+tar = { version = "0.4", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Uses the certificates and proxy that Windows is set up with
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }
+# Finds an installed driver
+windows-registry = "0.6"
+# Windows version, the PC's own architecture, and checking and starting PEAK's
+# installer
+windows = { version = "0.62", features = [
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # SocketCAN support (Linux only)
 [target.'cfg(target_os = "linux")'.dependencies]
 socketcan = "3"
 nix = { version = "0.27", features = ["net"] }
+
+# Signs test updates with a key made up for each test
+[dev-dependencies]
+base64 = "0.23"
+minisign = "0.7"
+
+# The pretend app that update checks are tested with. On Windows a test program
+# containing it needs an app manifest to start, which cargo doesn't add.
+[target.'cfg(not(target_os = "windows"))'.dev-dependencies]
+tauri = { version = "2.13", features = ["test"] }
 
 [features]
 default = ["custom-protocol"]

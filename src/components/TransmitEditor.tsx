@@ -36,7 +36,9 @@ export function TransmitEditor({ row, onClose }: TransmitEditorProps) {
   const [tab, setTab] = useState<"signals" | "data">("signals");
   const [name, setName] = useState(row?.name ?? "");
   const [comment, setComment] = useState(row?.comment ?? "");
-  const [netId, setNetId] = useState<string | null>(row?.netId ?? nets[0]?.id ?? null);
+  const [netId, setNetId] = useState<string | null>(
+    row ? row.netId : (nets[0]?.id ?? null)
+  );
   const [canIdHex, setCanIdHex] = useState(
     row ? row.canId.toString(16).toUpperCase() : "100"
   );
@@ -267,7 +269,7 @@ export function TransmitEditor({ row, onClose }: TransmitEditorProps) {
                 }}
                 className="select w-full"
               >
-                {nets.length === 0 && <option value="">No nets defined</option>}
+                <option value="">{nets.length === 0 ? "No nets defined" : "Unassigned"}</option>
                 {nets.map((n) => (
                   <option key={n.id} value={n.id}>
                     {n.name}

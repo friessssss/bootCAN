@@ -46,97 +46,21 @@ mkdir -p "$RELEASES_DIR"
 PLATFORM=$(uname -s)
 print_info "Detected platform: $PLATFORM"
 
-# Function to build for macOS
+# Function to build for macOS (Apple silicon only)
 build_macos() {
     print_info "Building for macOS..."
-    
-    # Build frontend
-    print_info "Building frontend..."
-    npm run build
-    
-    # Build Tauri app for macOS
-    print_info "Building Tauri app for macOS (aarch64)..."
-    npm run tauri build -- --target aarch64-apple-darwin || print_warn "aarch64 build reported errors, but continuing..."
-    
-    print_info "Building Tauri app for macOS (x86_64)..."
-    npm run tauri build -- --target x86_64-apple-darwin || print_warn "x86_64 build reported errors, but continuing..."
-    
-    # Copy DMG files and app bundles to releases directory
-    print_info "Copying macOS releases..."
-    
-    # Helper function to create DMG manually if Tauri's DMG creation failed
-    create_dmg_manually() {
-        local arch=$1
-        local app_path="src-tauri/target/${arch}/release/bundle/macos/bootCAN.app"
-        local dmg_name="bootCAN_${VERSION}_${arch}.dmg"
-        local dmg_path="$RELEASES_DIR/$dmg_name"
-        
-        if [ -d "$app_path" ]; then
-            print_info "Creating DMG manually for ${arch}..."
-            # Create a temporary directory for DMG contents
-            local temp_dir=$(mktemp -d)
-            cp -R "$app_path" "$temp_dir/"
-            
-            # Create DMG using hdiutil
-            hdiutil create -volname "bootCAN" -srcfolder "$temp_dir" -ov -format UDZO "$dmg_path" > /dev/null 2>&1
-            
-            if [ -f "$dmg_path" ]; then
-                print_info "Successfully created ${dmg_name}"
-                rm -rf "$temp_dir"
-                return 0
-            else
-                print_warn "Failed to create DMG manually, copying .app bundle instead"
-                cp -R "$app_path" "$RELEASES_DIR/bootCAN_${VERSION}_${arch}.app" 2>/dev/null || true
-                rm -rf "$temp_dir"
-                return 1
-            fi
-        fi
-        return 1
-    }
-    
-    # Helper function to find and copy DMG files
-    copy_dmg_if_exists() {
-        local arch=$1
-        local arch_name=$2
-        local target_dir="src-tauri/target/${arch}/release/bundle"
-        
-        # Check in dmg directory first (final location)
-        local dmg_final="${target_dir}/dmg/bootCAN_${VERSION}_${arch_name}.dmg"
-        local dmg_x64="${target_dir}/dmg/bootCAN_${VERSION}_x64.dmg"
-        
-        # Also check for any DMG file with the version pattern (Tauri might generate slightly different names)
-        local dmg_pattern="${target_dir}/dmg/bootCAN_*.dmg"
-        
-        # Check in macos directory (temporary location if DMG script failed)
-        local dmg_temp=$(find "${target_dir}/macos" -name "*.dmg" -type f 2>/dev/null | head -1)
-        
-        if [ -f "$dmg_final" ]; then
-            cp "$dmg_final" "$RELEASES_DIR/" 2>/dev/null && print_info "Copied ${arch_name} DMG from dmg directory" && return 0
-        elif [ -f "$dmg_x64" ] && [ "$arch_name" = "x86_64" ]; then
-            cp "$dmg_x64" "$RELEASES_DIR/bootCAN_${VERSION}_${arch_name}.dmg" 2>/dev/null && print_info "Copied ${arch_name} DMG (renamed from x64)" && return 0
-        elif [ -n "$dmg_temp" ] && [ -f "$dmg_temp" ]; then
-            # Extract the actual DMG name from Tauri output and rename to our format
-            local dmg_basename=$(basename "$dmg_temp")
-            cp "$dmg_temp" "$RELEASES_DIR/bootCAN_${VERSION}_${arch_name}.dmg" 2>/dev/null && print_info "Copied ${arch_name} DMG from temporary location" && return 0
-        fi
-        
-        return 1
-    }
-    
-    # Try to copy DMG files (if they exist from Tauri build)
-    print_info "Looking for aarch64 DMG..."
-    if ! copy_dmg_if_exists "aarch64-apple-darwin" "aarch64"; then
-        print_warn "aarch64 DMG not found, trying to create manually..."
-        create_dmg_manually "aarch64-apple-darwin" || true
+
+    # Also builds the frontend
+    npm run tauri build -- --target aarch64-apple-darwin
+
+    local dmg="src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/bootCAN_${VERSION}_aarch64.dmg"
+    if [ ! -f "$dmg" ]; then
+        print_error "The build made no $dmg"
+        exit 1
     fi
-    
-    print_info "Looking for x86_64 DMG..."
-    if ! copy_dmg_if_exists "x86_64-apple-darwin" "x86_64"; then
-        print_warn "x86_64 DMG not found, trying to create manually..."
-        create_dmg_manually "x86_64-apple-darwin" || true
-    fi
-    
-    print_info "macOS build complete! Files are in the $RELEASES_DIR directory"
+    cp "$dmg" "$RELEASES_DIR/"
+
+    print_info "macOS build complete! The DMG is in the $RELEASES_DIR directory"
 }
 
 # Function to build for Windows

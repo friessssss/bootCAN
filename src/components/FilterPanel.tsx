@@ -1,7 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { useShallow } from "zustand/react/shallow";
+import { useEffect, useState } from "react";
 import { useCanStore } from "../stores/canStore";
-import { invoke } from "@tauri-apps/api/core";
 import { PlusIcon, XMarkIcon } from "./icons";
 
 interface FilterRule {
@@ -65,72 +63,8 @@ function HexInput({
 export function FilterPanel() {
   const filters = useCanStore((s) => s.filters);
   const setFilters = useCanStore((s) => s.setFilters);
-  const nets = useCanStore(useShallow((s) => s.nets));
-  const [logic, setLogic] = useState<"and" | "or">("and");
-
-  // Reapply when a net (re)connects, not just when rules change
-  const netKey = nets.map((n) => `${n.id}:${n.connectionStatus}`).join(",");
-
-  // The receive list is only reset when the RULES change — never on net
-  // connect/disconnect (disconnecting must not clear received messages).
-  const rulesKey = JSON.stringify({ filters, logic });
-  const prevRulesKey = useRef(rulesKey);
-  const pendingReset = useRef(false);
-
-  // Auto-apply: debounce rule edits, push to every net, and reset the
-  // aggregated receive list so the effect of the filter is visible immediately.
-  useEffect(() => {
-    if (prevRulesKey.current !== rulesKey) {
-      prevRulesKey.current = rulesKey;
-      pendingReset.current = true;
-    }
-
-    const timer = setTimeout(() => {
-      const backendFilters: any[] = filters
-        .map((f) => {
-          switch (f.type) {
-            case "idRange":
-              return { IdRange: { min: f.idMin || 0, max: f.idMax ?? 0x7ff } };
-            case "idExact":
-              return { IdExact: f.idExact || 0 };
-            case "dlcRange":
-              return { DlcRange: { min: f.dlcMin || 0, max: f.dlcMax ?? 8 } };
-            case "direction":
-              return { Direction: { rx: f.rx || false, tx: f.tx || false } };
-            case "extendedId":
-              return { ExtendedId: f.extended || false };
-            case "remoteFrame":
-              return { RemoteFrame: f.remote || false };
-            default:
-              return null;
-          }
-        })
-        .filter((f) => f !== null);
-
-      for (const net of nets) {
-        invoke("set_advanced_filter", {
-          channelId: net.id,
-          filter: {
-            rules: backendFilters,
-            logic: logic === "and" ? "And" : "Or",
-          },
-        }).catch(() => {
-          // Net not registered in the backend yet (never connected) — fine
-        });
-      }
-
-      if (pendingReset.current) {
-        pendingReset.current = false;
-        useCanStore.setState({
-          monitorMessages: new Map(),
-          expandedRows: new Set(),
-        });
-      }
-    }, 300);
-
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rulesKey, netKey]);
+  const logic = useCanStore((s) => s.filterLogic);
+  const setLogic = useCanStore((s) => s.setFilterLogic);
 
   const addFilter = () => {
     setFilters([...filters, { type: "idRange", idMin: 0, idMax: 0x7ff }]);

@@ -29,7 +29,27 @@ export type {
   TransmitRow,
 } from "../types/can";
 
-interface CanState {
+/** Message shown under the toolbar until dismissed. */
+export interface Notice {
+  kind: "error" | "info";
+  text: string;
+  /** Adds a button that opens the setup screen. */
+  action?: "checkSetup";
+  /** About bootCAN or this computer, so opening a project doesn't clear it. */
+  appWide?: boolean;
+  /** The net whose symbol file couldn't be loaded. */
+  symbolNetId?: string;
+  /** The row whose cyclic message couldn't be sent. */
+  unsentRowId?: string;
+  /** That row's job. The notice goes when the row no longer runs it. */
+  unsentJobId?: string;
+  /** The separate notices shown together in this one; see `combineNotices`. */
+  parts?: Notice[];
+}
+
+export interface CanState {
+  notice: Notice | null;
+
   // Detected hardware / virtual interfaces (auto-updated on hot-plug)
   availableInterfaces: InterfaceInfo[];
 
@@ -39,6 +59,8 @@ interface CanState {
 
   // Filter rules (mirrors backend FilterSet per active net)
   filters: Array<{ type: string; [key: string]: any }>;
+  /** Whether a message has to match all rules or any of them. */
+  filterLogic: "and" | "or";
 
   // Message buffers
   traceMessages: CanFrame[];
@@ -67,6 +89,10 @@ interface CanState {
   traceSource: "live" | "file";
   traceNotice: string | null;
 
+  /** Where the user scrolled back to in the trace list. Null follows the newest. */
+  traceScrollTop: number | null;
+  exportFormat: "mcap" | "trc" | "csv";
+
   // Trace playback state
   playbackState: "stopped" | "playing" | "paused";
   playbackSpeed: number;
@@ -93,6 +119,7 @@ interface CanState {
 
   // --- Actions ---
   initializeBackend: () => Promise<void>;
+  setNotice: (notice: Notice | null) => void;
 
   // Messages
   clearMessages: () => Promise<void>;
@@ -108,6 +135,9 @@ interface CanState {
   stopRecording: () => Promise<void>;
   exportTrace: (filePath: string, format: "trc" | "mcap" | "csv") => Promise<number>;
 
+  setExportFormat: (format: CanState["exportFormat"]) => void;
+  setTraceScrollTop: (top: number | null) => void;
+
   // Trace playback
   loadTrace: (filePath: string) => Promise<number>;
   startPlayback: () => Promise<void>;
@@ -117,13 +147,20 @@ interface CanState {
   setPlaybackSpeed: (speed: number) => Promise<void>;
 
   // Nets
-  addNet: () => void;
+  /** Adds a disconnected net and returns its id. */
+  addNet: (init?: { assignedDeviceId?: string; bitrate?: number }) => string;
   removeNet: (id: string) => Promise<void>;
   updateNet: (id: string, updates: Partial<Omit<Net, "id" | "connectionStatus">>) => void;
   setActiveNet: (id: string) => void;
   connectNet: (id: string) => Promise<void>;
   disconnectNet: (id: string) => Promise<void>;
+  /** Throws if the file can't be used; `attachSymbolFile` shows a notice instead. */
   loadSymbolFile: (netId: string, filePath: string) => Promise<void>;
+  /**
+   * Lets the user choose a file, null for none. Does nothing if another
+   * project was opened meanwhile.
+   */
+  attachSymbolFile: (netId: string, chooseFile: () => Promise<string | null>) => Promise<void>;
   removeSymbolFile: (netId: string) => void;
 
   // Transmit
@@ -133,7 +170,7 @@ interface CanState {
     isRemote: boolean;
     dlc: number;
     data: number[];
-    channel?: string;
+    channel: string;
   }) => Promise<void>;
   addTransmitRow: (row: Omit<TransmitRow, "id" | "count" | "manualCount" | "paused" | "backendJobId">) => string;
   updateTransmitRow: (id: string, updates: Partial<Omit<TransmitRow, "id">>) => Promise<void>;
@@ -144,6 +181,9 @@ interface CanState {
 
   // Filters
   setFilters: (filters: Array<{ type: string; [key: string]: any }>) => void;
+  setFilterLogic: (logic: "and" | "or") => void;
+  /** Sends the filters to every net. */
+  applyFilters: () => void;
 
   // Project
   saveProject: (filePath: string) => Promise<void>;
@@ -158,14 +198,47 @@ interface CanState {
   setPlotData: (data: Map<string, PlotDataPoint[]>) => void;
 }
 
-// Event listener cleanup
-let unlistenBatch: UnlistenFn | null = null;
-let unlistenTrace: UnlistenFn | null = null;
-let unlistenStats: UnlistenFn | null = null;
-let unlistenInterfaces: UnlistenFn | null = null;
-let unlistenChannelError: UnlistenFn | null = null;
-let txCountTimer: ReturnType<typeof setInterval> | null = null;
-let isInitialized = false;
+/** The event listeners and the timer that keep the store up to date. */
+interface BackendLink {
+  /** Set once this link is cleaned up, which can be before it is complete. */
+  closed: boolean;
+  unlisten: UnlistenFn[];
+  timer?: ReturnType<typeof setInterval>;
+}
+let backendLink: BackendLink | null = null;
+
+/** Rows whose cyclic job is being started, so a second click can't start another. */
+const startingRowIds = new Set<string>();
+/** Jobs that ended while a start was still waiting for its answer. */
+const endedJobIds = new Set<string>();
+/** Why jobs couldn't send while a start was still waiting for its answer. */
+const earlySendFailures = new Map<string, string>();
+
+/** Number of the latest project open that was asked for. */
+let latestOpen = 0;
+/** Number of the open that may replace the session; older ones stop. */
+let currentOpen = 0;
+/** Number of the open whose project is shown. */
+let shownOpen = 0;
+/**
+ * Failed attaches that a waiting open is about to make irrelevant. They are
+ * only shown if that open fails and the session stays.
+ */
+let heldFailures: Notice[] = [];
+/** Resolves when every earlier turn is over; see `takeSessionTurn`. */
+let sessionFree: Promise<void> = Promise.resolve();
+
+/**
+ * Queue for changing the session's nets and symbols, one at a time. Without
+ * it, a symbol file still loading could reach the backend after a newer
+ * project's reset. Wait for `ready`, and always call `release` at the end.
+ */
+function takeSessionTurn(): { ready: Promise<void>; release: () => void } {
+  const ready = sessionFree;
+  let release!: () => void;
+  sessionFree = new Promise((resolve) => (release = resolve));
+  return { ready, release };
+}
 
 export const TRACE_WINDOW = 20_000;
 
@@ -214,11 +287,213 @@ function rowToFramePayload(row: TransmitRow) {
   };
 }
 
+export function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function symbolFileFailure(net: Net, filePath: string, error: unknown): Notice {
+  const fileName = filePath.split(/[\\/]/).pop();
+  return {
+    kind: "error",
+    symbolNetId: net.id,
+    text: `Couldn't load symbol file ${fileName} for ${net.name}: ${errorText(error)}`,
+  };
+}
+
+/** The separate notices shown in one. */
+function noticeParts(notice: Notice | null): Notice[] {
+  return notice ? (notice.parts ?? [notice]) : [];
+}
+
+/** Shows notices together, in this order. Each can still be removed alone. */
+function combineNotices(notices: Notice[]): Notice | null {
+  const parts = notices.flatMap(noticeParts);
+  if (parts.length <= 1) return parts[0] ?? null;
+  return {
+    kind: parts.some((p) => p.kind === "error") ? "error" : "info",
+    text: parts.map((p) => p.text).join("\n"),
+    action: parts.find((p) => p.action)?.action,
+    parts,
+  };
+}
+
+/** Adds to what is shown now, below it. */
+export function addNotice(added: Notice) {
+  const { notice, setNotice } = useCanStore.getState();
+  setNotice(combineNotices([...noticeParts(notice), added]));
+}
+
+/** Removes the matching parts of what is shown now and keeps the others. */
+export function removeNotices(matches: (part: Notice) => boolean) {
+  const { notice, setNotice } = useCanStore.getState();
+  const parts = noticeParts(notice);
+  const kept = parts.filter((part) => !matches(part));
+  if (kept.length < parts.length) setNotice(combineNotices(kept));
+}
+
+/** The parts of the notice that are not about the project. */
+const appWideParts = (notice: Notice | null) => noticeParts(notice).filter((p) => p.appWide);
+
+/**
+ * The parts that stay true whatever happens to a project or symbol file: also
+ * those about messages that still can't be sent.
+ */
+const lastingParts = (notice: Notice | null) =>
+  noticeParts(notice).filter((p) => p.appWide || p.unsentRowId);
+
+/**
+ * Says why a project didn't open. The session stays, and with it what is
+ * wrong with its messages and symbols.
+ */
+function showOpenFailure(text: string, held: Notice[] = []) {
+  const { notice, setNotice } = useCanStore.getState();
+  const older = noticeParts(notice).filter(
+    (p) => p.symbolNetId && !held.some((h) => h.symbolNetId === p.symbolNetId)
+  );
+  setNotice(combineNotices([...lastingParts(notice), { kind: "error", text }, ...older, ...held]));
+}
+
+/** The form in which the backend reads a filter rule, or null if it has none. */
+function backendFilterRule(f: CanState["filters"][number]) {
+  switch (f.type) {
+    case "idRange":
+      return { IdRange: { min: f.idMin || 0, max: f.idMax ?? 0x7ff } };
+    case "idExact":
+      return { IdExact: f.idExact || 0 };
+    case "dlcRange":
+      return { DlcRange: { min: f.dlcMin || 0, max: f.dlcMax ?? 8 } };
+    case "direction":
+      return { Direction: { rx: f.rx || false, tx: f.tx || false } };
+    case "extendedId":
+      return { ExtendedId: f.extended || false };
+    case "remoteFrame":
+      return { RemoteFrame: f.remote || false };
+    default:
+      return null;
+  }
+}
+
+/** Drop a notice about a failure that has since been put right. */
+function dropNotice(prefix: string) {
+  removeNotices((part) => part.text.startsWith(prefix));
+}
+
+/** Names the row whose running job couldn't send. The job goes on trying. */
+function showSendFailure(row: TransmitRow, jobId: string, error: string) {
+  removeNotices((part) => part.unsentRowId === row.id);
+  addNotice({
+    kind: "error",
+    text: `Couldn't send the cyclic message ${row.name}: ${error}`,
+    unsentRowId: row.id,
+    unsentJobId: jobId,
+  });
+}
+
+/** Whether the notice is about a job that its row no longer runs. */
+const isSettled = (part: Notice, rows: TransmitRow[]) =>
+  part.unsentRowId !== undefined &&
+  !rows.some((r) => r.id === part.unsentRowId && r.backendJobId === part.unsentJobId);
+
+async function stopJob(jobId: string) {
+  try {
+    await invoke("stop_periodic_transmit", { jobId });
+  } catch (e) {
+    console.error("Failed to stop periodic transmit:", e);
+  }
+}
+
+/**
+ * Pause a running row and wait for its job to stop. The row is marked paused
+ * at once, so an edit under way does not restart it.
+ */
+async function pauseRow(id: string, jobId: string) {
+  const update = (changes: Partial<TransmitRow>) =>
+    useCanStore.setState((s) => ({
+      transmitRows: s.transmitRows.map((r) =>
+        r.id === id && r.backendJobId === jobId ? { ...r, ...changes } : r
+      ),
+    }));
+  update({ paused: true });
+  await stopJob(jobId);
+  update({ backendJobId: undefined });
+}
+
+/** Start a paused row's cyclic job. Needs a connected net. */
+async function startRowJob(id: string) {
+  const { transmitRows, nets } = useCanStore.getState();
+  const row = transmitRows.find((r) => r.id === id);
+  if (!row || row.backendJobId || row.cycleMs <= 0 || startingRowIds.has(id)) return;
+  if (nets.find((n) => n.id === row.netId)?.connectionStatus !== "connected") {
+    console.warn("Cannot start cyclic transmit: net not connected");
+    return;
+  }
+  const failure = `Couldn't start ${row.name}: `;
+
+  const request = { frame: rowToFramePayload(row), intervalMs: row.cycleMs };
+  startingRowIds.add(id);
+  try {
+    const jobId = await invoke<string>("start_periodic_transmit", request);
+    if (endedJobIds.has(jobId)) return;
+
+    // Never leave a job running that the list doesn't show exactly as it is.
+    const now = useCanStore.getState().transmitRows.find((r) => r.id === id);
+    const unchanged =
+      now &&
+      JSON.stringify({ frame: rowToFramePayload(now), intervalMs: now.cycleMs }) ===
+        JSON.stringify(request);
+    if (!unchanged) {
+      await stopJob(jobId);
+      return;
+    }
+    useCanStore.setState((s) => ({
+      transmitRows: s.transmitRows.map((r) =>
+        r.id === id ? { ...r, paused: false, backendJobId: jobId } : r
+      ),
+    }));
+    dropNotice(failure);
+    const sendError = earlySendFailures.get(jobId);
+    if (sendError !== undefined) showSendFailure(now, jobId, sendError);
+  } catch (e) {
+    console.error("Failed to start periodic transmit:", e);
+    useCanStore.getState().setNotice({ kind: "error", text: failure + errorText(e) });
+  } finally {
+    startingRowIds.delete(id);
+    if (startingRowIds.size === 0) {
+      endedJobIds.clear();
+      earlySendFailures.clear();
+    }
+  }
+}
+
+/** Shows a recording that an earlier page started, which goes on without it. */
+async function showBackendTrace(link: BackendLink) {
+  const { traceEpoch } = useCanStore.getState();
+  try {
+    const window = await invoke<TraceWindow>("get_trace_window", { limit: TRACE_WINDOW });
+    useCanStore.setState((s) => {
+      // Not if the user started or cleared a recording meanwhile
+      if (link.closed || s.traceEpoch !== traceEpoch) return s;
+      return {
+        isRecording: window.recording,
+        traceEpoch: window.epoch,
+        traceMessages: window.frames,
+        traceHighWater: window.frameCount,
+        traceFrameCount: window.frameCount,
+        traceTruncated: window.truncated,
+      };
+    });
+  } catch (error) {
+    console.error("Failed to read the trace:", error);
+  }
+}
+
 export const useCanStore = create<CanState>((set, get) => ({
+  notice: null,
   availableInterfaces: [],
   nets: [],
   activeNetId: null,
   filters: [],
+  filterLogic: "and",
   traceMessages: [],
   monitorMessages: new Map<string, MonitorEntry>(),
   maxMessages: TRACE_WINDOW,
@@ -234,6 +509,8 @@ export const useCanStore = create<CanState>((set, get) => ({
   traceHighWater: 0,
   traceSource: "live",
   traceNotice: null,
+  traceScrollTop: null,
+  exportFormat: "mcap",
   playbackState: "stopped",
   playbackSpeed: 1.0,
   loadedTraceFile: null,
@@ -251,34 +528,81 @@ export const useCanStore = create<CanState>((set, get) => ({
 
   initializeBackend: async () => {
     // Prevent duplicate initialization (React StrictMode calls effects twice)
-    if (isInitialized) return;
-    isInitialized = true;
+    if (backendLink) return;
+    const link: BackendLink = { closed: false, unlisten: [] };
+    backendLink = link;
+
+    // Cleanup can happen during any wait below. Nothing may be left behind.
+    const subscribe = async <T>(name: string, handler: (event: { payload: T }) => void) => {
+      if (link.closed) return;
+      const unlisten = await listen<T>(name, handler);
+      if (link.closed) unlisten();
+      else link.unlisten.push(unlisten);
+    };
 
     try {
-      const interfaces = await invoke<InterfaceInfo[]>("get_interfaces");
-      set({ availableInterfaces: interfaces });
+      // An earlier page may have left nets connected and messages running,
+      // which this page knows nothing about. Before anything else, stop them.
+      await invoke("go_offline");
 
       // Hot-plug: the backend re-enumerates every 2s and emits on changes
-      unlistenInterfaces = await listen<InterfaceInfo[]>("interfaces-changed", (event) => {
+      let interfacesChanged = false;
+      await subscribe<InterfaceInfo[]>("interfaces-changed", (event) => {
+        interfacesChanged = true;
         set({ availableInterfaces: event.payload });
       });
 
       // A connected channel died (e.g. device unplugged)
-      unlistenChannelError = await listen<{ channelId: string; error: string }>(
+      await subscribe<{ channelId: string; error: string }>(
         "channel-error",
         (event) => {
           const { channelId, error } = event.payload;
           console.warn(`Net ${channelId} failed: ${error}`);
+          const net = get().nets.find((n) => n.id === channelId);
+          if (!net) return;
           set((s) => ({
             nets: s.nets.map((n) =>
               n.id === channelId ? { ...n, connectionStatus: "error" } : n
             ),
+            notice: { kind: "error", text: `${net.name} was disconnected: ${error}` },
           }));
         }
       );
 
+      // Cyclic jobs stopped by the backend: net disconnected, device lost, or
+      // going offline. They never resume by themselves.
+      await subscribe<{ jobIds: string[] }>("periodic-jobs-ended", (event) => {
+        const ended = new Set(event.payload.jobIds);
+        if (startingRowIds.size > 0) ended.forEach((jobId) => endedJobIds.add(jobId));
+        set((s) => ({
+          transmitRows: s.transmitRows.map((r) =>
+            r.backendJobId && ended.has(r.backendJobId)
+              ? { ...r, paused: true, backendJobId: undefined }
+              : r
+          ),
+        }));
+      });
+
+      // The driver doesn't accept a cyclic message. Its job goes on trying.
+      await subscribe<{ jobId: string; error: string }>("periodic-send-failed", (event) => {
+        const { jobId, error } = event.payload;
+        const row = get().transmitRows.find((r) => r.backendJobId === jobId);
+        if (row) showSendFailure(row, jobId, error);
+        // Maybe the start of this job hasn't been answered yet.
+        else if (startingRowIds.size > 0) earlySendFailures.set(jobId, error);
+      });
+
+      // Everything was stopped, for an update or another project. Nothing
+      // connects again by itself.
+      await subscribe<null>("went-offline", () => {
+        set((s) => ({
+          nets: s.nets.map((n) => ({ ...n, connectionStatus: "disconnected" })),
+          playbackState: "stopped",
+        }));
+      });
+
       // Batched frame delivery (~30 Hz): one store update per batch
-      unlistenBatch = await listen<CanFrame[]>("can-message-batch", (event) => {
+      await subscribe<CanFrame[]>("can-message-batch", (event) => {
         const state = get();
         if (state.isPaused) return;
         const frames = event.payload;
@@ -380,7 +704,7 @@ export const useCanStore = create<CanState>((set, get) => ({
 
       // Background trace tail. Independent of the receive-list filter and of
       // which window is open.
-      unlistenTrace = await listen<TraceUiBatch>("trace-frame-batch", (event) => {
+      await subscribe<TraceUiBatch>("trace-frame-batch", (event) => {
         const { epoch, startIndex, frames } = event.payload;
         if (frames.length === 0) return;
         const state = get();
@@ -404,7 +728,7 @@ export const useCanStore = create<CanState>((set, get) => ({
       });
 
       // Per-net bus statistics
-      unlistenStats = await listen<BusStats & { channelId: string }>("bus-stats", (event) => {
+      await subscribe<BusStats & { channelId: string }>("bus-stats", (event) => {
         const { channelId, ...stats } = event.payload;
         set((s) => {
           const newStats = new Map(s.busStats);
@@ -414,7 +738,8 @@ export const useCanStore = create<CanState>((set, get) => ({
       });
 
       // Poll cyclic transmit counts and the background trace size.
-      txCountTimer = setInterval(async () => {
+      if (link.closed) return;
+      link.timer = setInterval(async () => {
         const rows = get().transmitRows;
         if (rows.some((r) => r.backendJobId)) {
           try {
@@ -440,11 +765,28 @@ export const useCanStore = create<CanState>((set, get) => ({
           // ignore
         }
       }, 500);
+
+      // Without waiting: a slow driver must not hold up the listeners.
+      invoke<InterfaceInfo[]>("get_interfaces")
+        .then((interfaces) => {
+          // An event that came first is newer.
+          if (!link.closed && !interfacesChanged) set({ availableInterfaces: interfaces });
+        })
+        .catch((error) => console.error("Failed to list the interfaces:", error));
+      await showBackendTrace(link);
     } catch (error) {
       console.error("Failed to initialize backend:", error);
-      isInitialized = false; // Allow retry on error
+      if (link.closed) return;
+      cleanupCanStore(); // Allow retry on error
+      get().setNotice({
+        kind: "error",
+        appWide: true,
+        text: `bootCAN couldn't start properly. Close it and open it again. ${errorText(error)}`,
+      });
     }
   },
+
+  setNotice: (notice) => set({ notice }),
 
   clearMessages: async () => {
     if (get().playbackState !== "stopped") {
@@ -453,6 +795,7 @@ export const useCanStore = create<CanState>((set, get) => ({
     const status = await invoke<TraceStatus>("clear_trace");
     set({
       traceMessages: [],
+      traceScrollTop: null,
       monitorMessages: new Map<string, MonitorEntry>(),
       expandedRows: new Set<string>(),
       traceEpoch: status.epoch,
@@ -507,12 +850,20 @@ export const useCanStore = create<CanState>((set, get) => ({
     }
     if (get().playbackState !== "stopped") {
       await invoke("stop_playback");
+      set({ playbackState: "stopped" });
     }
-    const status = await invoke<TraceStatus>("start_trace");
+    let status: TraceStatus;
+    try {
+      status = await invoke<TraceStatus>("start_trace");
+    } catch (error) {
+      get().setNotice({ kind: "error", text: errorText(error) });
+      return;
+    }
     set({
       isRecording: true,
       traceEpoch: status.epoch,
       traceMessages: [],
+      traceScrollTop: null,
       traceHighWater: 0,
       traceFrameCount: 0,
       traceTruncated: false,
@@ -557,6 +908,9 @@ export const useCanStore = create<CanState>((set, get) => ({
     }
   },
 
+  setExportFormat: (exportFormat) => set({ exportFormat }),
+  setTraceScrollTop: (traceScrollTop) => set({ traceScrollTop }),
+
   loadTrace: async (filePath: string) => {
     const state = get();
     // Map TRC bus numbers the same way export writes them.
@@ -586,6 +940,7 @@ export const useCanStore = create<CanState>((set, get) => ({
       loadedTraceFile: filePath,
       playbackFrameCount: count,
       traceMessages: traceFrames,
+      traceScrollTop: null,
       traceSource: "file",
     });
     return count;
@@ -618,7 +973,7 @@ export const useCanStore = create<CanState>((set, get) => ({
 
   // --- Nets ---
 
-  addNet: () => {
+  addNet: (init) => {
     const id = `net_${Date.now()}`;
     set((s) => ({
       nets: [
@@ -626,27 +981,30 @@ export const useCanStore = create<CanState>((set, get) => ({
         {
           id,
           name: `Net ${s.nets.length + 1}`,
-          bitrate: 500000,
-          assignedDeviceId: null,
+          bitrate: init?.bitrate ?? 500000,
+          assignedDeviceId: init?.assignedDeviceId ?? null,
           symbolFilePath: null,
           connectionStatus: "disconnected",
         },
       ],
       activeNetId: s.activeNetId ?? id,
     }));
+    return id;
   },
 
   removeNet: async (id: string) => {
-    const net = get().nets.find((n) => n.id === id);
-    if (net && net.connectionStatus === "connected") {
-      await get().disconnectNet(id);
-    }
+    // Whatever the status shown, the backend may be connected or connecting.
+    await get().disconnectNet(id);
     set((s) => {
       const nets = s.nets.filter((n) => n.id !== id);
       return {
         nets,
         activeNetId:
           s.activeNetId === id ? (nets.length > 0 ? nets[0].id : null) : s.activeNetId,
+        // Its messages stay in the list, without a net and stopped.
+        transmitRows: s.transmitRows.map((r) =>
+          r.netId === id ? { ...r, netId: null, paused: true, backendJobId: undefined } : r
+        ),
       };
     });
   },
@@ -661,34 +1019,56 @@ export const useCanStore = create<CanState>((set, get) => ({
   connectNet: async (id: string) => {
     const net = get().nets.find((n) => n.id === id);
     if (!net || !net.assignedDeviceId) return;
+    if (net.connectionStatus === "connecting" || net.connectionStatus === "connected") return;
 
     set((s) => ({
       nets: s.nets.map((n) => (n.id === id ? { ...n, connectionStatus: "connecting" } : n)),
     }));
 
+    const failure = `Couldn't connect ${net.name}: `;
     try {
       await invoke("connect_channel", {
         channelId: id,
         interfaceId: net.assignedDeviceId,
         bitrate: net.bitrate,
       });
+      const status = get().nets.find((n) => n.id === id)?.connectionStatus;
+      if (status === undefined || status === "disconnected") {
+        // Removed or disconnected while connecting
+        await get().disconnectNet(id);
+        return;
+      }
       set((s) => ({
-        nets: s.nets.map((n) => (n.id === id ? { ...n, connectionStatus: "connected" } : n)),
+        nets: s.nets.map((n) =>
+          n.id === id && n.connectionStatus === "connecting"
+            ? { ...n, connectionStatus: "connected" }
+            : n
+        ),
       }));
+      dropNotice(failure);
     } catch (error) {
       console.error("Failed to connect net:", error);
-      set((s) => ({
-        nets: s.nets.map((n) => (n.id === id ? { ...n, connectionStatus: "error" } : n)),
-      }));
-      throw error;
+      set((s) => {
+        // Say nothing about a net removed or disconnected in the meantime.
+        if (s.nets.find((n) => n.id === id)?.connectionStatus !== "connecting") return s;
+        return {
+          nets: s.nets.map((n) => (n.id === id ? { ...n, connectionStatus: "error" } : n)),
+          notice: { kind: "error", text: failure + errorText(error) },
+        };
+      });
     }
   },
 
   disconnectNet: async (id: string) => {
+    const name = get().nets.find((n) => n.id === id)?.name ?? "the net";
     try {
       await invoke("disconnect_channel", { channelId: id });
     } catch (error) {
       console.error("Failed to disconnect net:", error);
+      get().setNotice({
+        kind: "error",
+        text: `Couldn't disconnect ${name} cleanly: ${errorText(error)}`,
+      });
     }
     set((s) => ({
       nets: s.nets.map((n) => (n.id === id ? { ...n, connectionStatus: "disconnected" } : n)),
@@ -709,9 +1089,43 @@ export const useCanStore = create<CanState>((set, get) => ({
       newNames.set(netId, nameMap);
       return {
         messageNames: newNames,
-        nets: s.nets.map((n) => (n.id === netId ? { ...n, symbolFilePath: filePath } : n)),
+        nets: s.nets.map((n) =>
+          n.id === netId ? { ...n, symbolFilePath: filePath, symbolsMissing: undefined } : n
+        ),
       };
     });
+  },
+
+  attachSymbolFile: async (netId, chooseFile) => {
+    // Before choosing, which can take long enough to open another project.
+    const shown = shownOpen;
+    const filePath = await chooseFile();
+    if (filePath === null) return;
+    const current = currentOpen;
+    const turn = takeSessionTurn();
+    try {
+      await turn.ready;
+      // The net may be gone by now. A new project can use the same id.
+      const net = get().nets.find((n) => n.id === netId);
+      if (!net || shown !== shownOpen) return;
+
+      const isOther = (f: Notice) => f.symbolNetId !== netId;
+      try {
+        await get().loadSymbolFile(netId, filePath);
+      } catch (error) {
+        const failure = symbolFileFailure(net, filePath, error);
+        if (current === currentOpen) {
+          get().setNotice(combineNotices([...lastingParts(get().notice), failure]));
+        }
+        // A newer project is waiting to replace this session.
+        else heldFailures = [...heldFailures.filter(isOther), failure];
+        return;
+      }
+      heldFailures = heldFailures.filter(isOther);
+      removeNotices((part) => !isOther(part));
+    } finally {
+      turn.release();
+    }
   },
 
   removeSymbolFile: (netId: string) =>
@@ -720,7 +1134,9 @@ export const useCanStore = create<CanState>((set, get) => ({
       newNames.delete(netId);
       return {
         messageNames: newNames,
-        nets: s.nets.map((n) => (n.id === netId ? { ...n, symbolFilePath: null } : n)),
+        nets: s.nets.map((n) =>
+          n.id === netId ? { ...n, symbolFilePath: null, symbolsMissing: undefined } : n
+        ),
       };
     }),
 
@@ -746,56 +1162,45 @@ export const useCanStore = create<CanState>((set, get) => ({
     const row = get().transmitRows.find((r) => r.id === id);
     if (!row) return;
     const merged = { ...row, ...updates };
+    // Apply first: the row may change again while waiting for the backend.
+    set((s) => ({
+      transmitRows: s.transmitRows.map((r) => (r.id === id ? { ...r, ...updates } : r)),
+    }));
 
-    if (row.backendJobId) {
-      const cycleChanged = updates.cycleMs !== undefined && updates.cycleMs !== row.cycleMs;
-      const netChanged = updates.netId !== undefined && updates.netId !== row.netId;
-      if (cycleChanged || netChanged || merged.cycleMs <= 0) {
-        // Interval/target changes restart the job
-        try {
-          await invoke("stop_periodic_transmit", { jobId: row.backendJobId });
-        } catch (e) {
-          console.error("Failed to stop periodic transmit:", e);
-        }
-        merged.backendJobId = undefined;
-        if (merged.cycleMs > 0 && !merged.paused) {
-          try {
-            merged.backendJobId = await invoke<string>("start_periodic_transmit", {
-              frame: rowToFramePayload(merged),
-              intervalMs: merged.cycleMs,
-            });
-          } catch (e) {
-            console.error("Failed to restart periodic transmit:", e);
-            merged.paused = true;
-          }
-        }
-      } else {
-        // Data-only edit: update the running job in place (no glitch)
-        try {
-          await invoke("update_periodic_transmit", {
-            jobId: row.backendJobId,
-            frame: rowToFramePayload(merged),
-          });
-        } catch (e) {
-          console.error("Failed to update periodic transmit:", e);
-        }
+    const jobId = row.backendJobId;
+    if (!jobId) return;
+    if (
+      merged.cycleMs === row.cycleMs &&
+      merged.netId === row.netId &&
+      merged.cycleMs > 0
+    ) {
+      // Data-only edit: update the running job in place (no glitch)
+      try {
+        await invoke("update_periodic_transmit", { jobId, frame: rowToFramePayload(merged) });
+      } catch (e) {
+        console.error("Failed to update periodic transmit:", e);
       }
+      return;
     }
 
+    // Interval/target changes restart the job, if its net is connected
+    await stopJob(jobId);
+    const now = get().transmitRows.find((r) => r.id === id);
+    // Deleted, ended or already restarted by another edit
+    if (now?.backendJobId !== jobId) return;
+    // Moved by another edit, which decides about the restart itself
+    if (now.netId !== merged.netId) return;
     set((s) => ({
-      transmitRows: s.transmitRows.map((r) => (r.id === id ? merged : r)),
+      transmitRows: s.transmitRows.map((r) =>
+        r.id === id ? { ...r, paused: true, backendJobId: undefined } : r
+      ),
     }));
+    if (!now.paused) await startRowJob(id);
   },
 
   removeTransmitRow: async (id: string) => {
     const row = get().transmitRows.find((r) => r.id === id);
-    if (row?.backendJobId) {
-      try {
-        await invoke("stop_periodic_transmit", { jobId: row.backendJobId });
-      } catch (e) {
-        console.error("Failed to stop periodic transmit:", e);
-      }
-    }
+    if (row?.backendJobId) await pauseRow(id, row.backendJobId);
     set((s) => ({
       transmitRows: s.transmitRows.filter((r) => r.id !== id),
       selectedTransmitRowId: s.selectedTransmitRowId === id ? null : s.selectedTransmitRowId,
@@ -807,37 +1212,9 @@ export const useCanStore = create<CanState>((set, get) => ({
     if (!row || row.cycleMs <= 0) return;
 
     if (row.backendJobId) {
-      // Running -> pause
-      try {
-        await invoke("stop_periodic_transmit", { jobId: row.backendJobId });
-      } catch (e) {
-        console.error("Failed to stop periodic transmit:", e);
-      }
-      set((s) => ({
-        transmitRows: s.transmitRows.map((r) =>
-          r.id === id ? { ...r, paused: true, backendJobId: undefined } : r
-        ),
-      }));
+      await pauseRow(id, row.backendJobId);
     } else {
-      // Paused -> run (needs a connected net)
-      const net = get().nets.find((n) => n.id === row.netId);
-      if (!net || net.connectionStatus !== "connected") {
-        console.warn("Cannot start cyclic transmit: net not connected");
-        return;
-      }
-      try {
-        const backendJobId = await invoke<string>("start_periodic_transmit", {
-          frame: rowToFramePayload(row),
-          intervalMs: row.cycleMs,
-        });
-        set((s) => ({
-          transmitRows: s.transmitRows.map((r) =>
-            r.id === id ? { ...r, paused: false, backendJobId } : r
-          ),
-        }));
-      } catch (e) {
-        console.error("Failed to start periodic transmit:", e);
-      }
+      await startRowJob(id);
     }
   },
 
@@ -846,6 +1223,7 @@ export const useCanStore = create<CanState>((set, get) => ({
     if (!row) return;
     const net = get().nets.find((n) => n.id === row.netId);
     if (!net || net.connectionStatus !== "connected") return;
+    const failure = `Couldn't send ${row.name}: `;
     try {
       await invoke("send_message", { frame: rowToFramePayload(row) });
       set((s) => ({
@@ -855,14 +1233,30 @@ export const useCanStore = create<CanState>((set, get) => ({
             : r
         ),
       }));
+      dropNotice(failure);
     } catch (e) {
       console.error("Failed to send frame:", e);
+      get().setNotice({ kind: "error", text: failure + errorText(e) });
     }
   },
 
   setSelectedTransmitRow: (id) => set({ selectedTransmitRowId: id }),
 
   setFilters: (filters) => set({ filters }),
+  setFilterLogic: (filterLogic) => set({ filterLogic }),
+
+  applyFilters: () => {
+    const { nets, filters, filterLogic } = get();
+    const filter = {
+      rules: filters.map(backendFilterRule).filter((rule) => rule !== null),
+      logic: filterLogic === "and" ? "And" : "Or",
+    };
+    for (const net of nets) {
+      invoke("set_advanced_filter", { channelId: net.id, filter }).catch(() => {
+        // Net not registered in the backend yet (never connected) — fine
+      });
+    }
+  },
 
   // --- Project ---
 
@@ -891,61 +1285,131 @@ export const useCanStore = create<CanState>((set, get) => ({
       signalValues: r.signalValues ?? null,
     }));
 
-    await invoke("save_project", { filePath, nets, filters, transmitRows });
+    const failure = "Couldn't save the project: ";
+    try {
+      const { filterLogic } = state;
+      await invoke("save_project", { filePath, nets, filters, filterLogic, transmitRows });
+      dropNotice(failure);
+    } catch (error) {
+      get().setNotice({ kind: "error", text: failure + errorText(error) });
+    }
   },
 
   loadProject: async (filePath: string) => {
-    const project = await invoke<ProjectFile>("load_project", { filePath });
+    const opening = ++latestOpen;
+    const failure = "Couldn't open the project: ";
+    let project: ProjectFile;
+    try {
+      project = await invoke<ProjectFile>("load_project", { filePath });
+    } catch (error) {
+      if (opening === latestOpen) showOpenFailure(errorText(error));
+      return;
+    }
+    if (opening !== latestOpen) return;
 
-    const nets: Net[] = project.nets.map((n) => ({
-      id: n.id,
-      name: n.name,
-      bitrate: n.bitrate,
-      assignedDeviceId: n.assignedDeviceId,
-      symbolFilePath: n.symbolFilePath,
-      comment: n.comment ?? undefined,
-      connectionStatus: "disconnected" as ConnectionStatus,
-    }));
+    let nets: Net[];
+    let transmitRows: TransmitRow[];
+    let filters: CanState["filters"];
+    try {
+      // Build everything before going offline, so a bad file changes nothing.
+      nets = project.nets.map((n) => ({
+        id: n.id,
+        name: n.name,
+        bitrate: n.bitrate,
+        assignedDeviceId: n.assignedDeviceId,
+        symbolFilePath: n.symbolFilePath || null,
+        comment: n.comment ?? undefined,
+        connectionStatus: "disconnected" as ConnectionStatus,
+      }));
+      transmitRows = project.transmitRows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        comment: r.comment,
+        netId: r.netId,
+        canId: r.canId,
+        isExtended: r.isExtended,
+        isRemote: r.isRemote,
+        dlc: r.dlc,
+        data: r.data,
+        cycleMs: r.cycleMs,
+        paused: true,
+        count: 0,
+        manualCount: 0,
+        signalValues: r.signalValues ?? undefined,
+      }));
+      filters = project.filters.map((f) => f.data);
+    } catch (error) {
+      showOpenFailure(failure + errorText(error));
+      return;
+    }
 
-    const transmitRows: TransmitRow[] = project.transmitRows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      comment: r.comment,
-      netId: r.netId,
-      canId: r.canId,
-      isExtended: r.isExtended,
-      isRemote: r.isRemote,
-      dlc: r.dlc,
-      data: r.data,
-      cycleMs: r.cycleMs,
-      paused: true,
-      count: 0,
-      manualCount: 0,
-      signalValues: r.signalValues ?? undefined,
-    }));
+    // From here an older open stops. Wait for it, and for a symbol file being
+    // attached: their last command could otherwise reach the backend after the
+    // reset, and add its symbols to this project.
+    currentOpen = opening;
+    const turn = takeSessionTurn();
+    try {
+      await turn.ready;
+      if (opening !== currentOpen) return;
+      await invoke("reset_session");
+      shownOpen = opening;
+      heldFailures = [];
+      const { notice } = get();
+      set({
+        nets,
+        filters,
+        filterLogic: project.filterLogic ?? "and",
+        transmitRows,
+        activeNetId: nets.length > 0 ? nets[0].id : null,
+        selectedTransmitRowId: null,
+        messageNames: new Map(),
+        monitorMessages: new Map(),
+        expandedRows: new Set(),
+        busStats: new Map(),
+        selectedPlotSignals: [],
+        plotData: new Map(),
+        playbackState: "stopped", // going offline stops playback
+        // A newer open may have failed meanwhile; keep what it said.
+        notice: combineNotices(
+          opening === latestOpen
+            ? appWideParts(notice)
+            : noticeParts(notice).filter((p) => !p.symbolNetId && !p.unsentRowId)
+        ),
+      });
 
-    set({
-      nets,
-      filters: project.filters.map((f) => f.data),
-      transmitRows,
-      activeNetId: nets.length > 0 ? nets[0].id : null,
-      messageNames: new Map(),
-    });
-
-    // Load symbol files (also updates the backend databases)
-    for (const net of nets) {
-      if (net.symbolFilePath) {
+      // Load symbol files (also updates the backend databases)
+      const failures: Notice[] = [];
+      for (const net of nets) {
+        if (opening !== currentOpen) return;
+        if (!net.symbolFilePath) continue;
         try {
           await get().loadSymbolFile(net.id, net.symbolFilePath);
         } catch (error) {
-          console.warn(`Failed to load symbol file for net ${net.name}:`, error);
+          failures.push(symbolFileFailure(net, net.symbolFilePath, error));
           set((s) => ({
-            nets: s.nets.map((n) =>
-              n.id === net.id ? { ...n, symbolFilePath: null } : n
-            ),
+            nets: s.nets.map((n) => (n.id === net.id ? { ...n, symbolsMissing: true } : n)),
           }));
         }
       }
+      if (opening !== currentOpen) return;
+      // Older versions didn't save it, and a wrong guess hides messages.
+      if (!project.filterLogic && filters.length > 1) {
+        const text =
+          "This project doesn't say how its filters work together. Check whether messages must match all rules or any of them.";
+        get().setNotice(combineNotices([...lastingParts(get().notice), { kind: "info", text }]));
+      }
+      if (failures.length > 0) {
+        const { notice } = get();
+        const kept = opening === latestOpen ? noticeParts(notice) : lastingParts(notice);
+        get().setNotice(combineNotices([...kept, ...failures]));
+      }
+    } catch (error) {
+      if (opening === currentOpen) {
+        showOpenFailure(failure + errorText(error), heldFailures);
+        heldFailures = [];
+      }
+    } finally {
+      turn.release();
     }
   },
 
@@ -1008,6 +1472,13 @@ export const useCanStore = create<CanState>((set, get) => ({
   setPlotData: (data: Map<string, PlotDataPoint[]>) => set({ plotData: data }),
 }));
 
+// However a job stops: paused, restarted, deleted, or ended by the backend.
+useCanStore.subscribe(({ transmitRows }, previous) => {
+  if (transmitRows !== previous.transmitRows) {
+    removeNotices((part) => isSettled(part, transmitRows));
+  }
+});
+
 // Counts come back from Rust as u64 -> JS number
 type u64Number = number;
 
@@ -1025,18 +1496,9 @@ export const useNetName = () => {
 
 // Cleanup function for unmounting
 export const cleanupCanStore = () => {
-  unlistenBatch?.();
-  unlistenBatch = null;
-  unlistenTrace?.();
-  unlistenTrace = null;
-  unlistenStats?.();
-  unlistenStats = null;
-  unlistenInterfaces?.();
-  unlistenInterfaces = null;
-  unlistenChannelError?.();
-  unlistenChannelError = null;
-  if (txCountTimer) {
-    clearInterval(txCountTimer);
-    txCountTimer = null;
-  }
+  if (!backendLink) return;
+  backendLink.closed = true;
+  backendLink.unlisten.forEach((unlisten) => unlisten());
+  clearInterval(backendLink.timer);
+  backendLink = null;
 };

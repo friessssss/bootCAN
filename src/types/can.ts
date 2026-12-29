@@ -58,6 +58,11 @@ export interface Net {
   bitrate: number;
   assignedDeviceId: string | null;
   symbolFilePath: string | null;
+  /**
+   * The project names a symbol file that could not be loaded. Its path is kept,
+   * so that saving the project doesn't lose it.
+   */
+  symbolsMissing?: boolean;
   comment?: string;
   connectionStatus: ConnectionStatus;
 }
@@ -136,4 +141,84 @@ export type SortDir = "asc" | "desc";
 export interface MonitorSort {
   key: SortKey;
   dir: SortDir;
+}
+
+// --- Driver setup ---
+
+export type DriverState =
+  | "ready"
+  | "updateRecommended"
+  | "missing"
+  | "tooOld"
+  | "broken"
+  | "restartRequired"
+  | "unsupported";
+
+export type AdapterState = "none" | "waitingForDriver" | "notResponding" | "inUse" | "ready";
+
+/** What fixes the driver: bootCAN's own copy, PEAK's installer, PEAK's website or nothing. */
+export type InstallAction = "bundled" | "download" | "website" | "nothing";
+
+/** Answer of get_setup_status. */
+export interface SetupStatus {
+  /** "macos", "windows" or "linux" */
+  platform: string;
+  driver: {
+    state: DriverState;
+    version: string | null;
+    location: string | null;
+    /** Why the driver can't be used. */
+    detail: string | null;
+  };
+  adapter: {
+    state: AdapterState;
+    model: string | null;
+    firstChannelOnly: boolean;
+    /** The interface to connect to, as listed by get_interfaces. */
+    interfaceId: string | null;
+  };
+  installAction: InstallAction;
+  showOnLaunch: boolean;
+}
+
+/** Answer of install_driver. */
+export interface DriverInstall {
+  result: "installed" | "restartRequired" | "cancelled" | "notTrusted";
+  action: InstallAction;
+  message: string | null;
+}
+
+/** Payload of driver-install-progress. Windows only. */
+export interface InstallProgress {
+  phase: "downloading" | "verifying" | "installing" | "checking";
+  received: number;
+  /** Bytes to download, if known. */
+  total: number | null;
+}
+
+// --- Updates of bootCAN ---
+
+/** Answer of check_for_update, null if this is the newest version. */
+export interface UpdateInfo {
+  version: string;
+  /** Release notes from the network. Only ever show them as plain text. */
+  notes: string | null;
+}
+
+/** Answer of get_update_state: what is in the way of an update, and what it would end. */
+export interface UpdateState {
+  recording: boolean;
+  /** Net ids */
+  connectedNets: string[];
+  /** Frames in the retained trace, which a restart loses. */
+  traceFrames: number;
+  /** The Mac app runs from where it can't be replaced. */
+  moveToApplications: boolean;
+}
+
+/** Payload of update-progress, in bytes. */
+export interface UpdateProgress {
+  received: number;
+  /** Null if unknown. */
+  total: number | null;
 }

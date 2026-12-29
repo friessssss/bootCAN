@@ -1,8 +1,9 @@
 # bootCAN
 
-A modern, cross-platform CAN/CAN FD network monitoring and analysis tool built with Rust and React.
+A modern, cross-platform CAN network monitoring and analysis tool built with Rust and React.
+It sends and receives classic CAN frames. CAN FD is not supported yet.
 
-**Version 0.3.2**
+**Version 0.4.0**
 
 ## Features
 
@@ -11,7 +12,7 @@ A modern, cross-platform CAN/CAN FD network monitoring and analysis tool built w
 - **Signal-level transmit editing**: compose payloads by typing physical signal values (with enum dropdowns); bytes are encoded through the symbol file, with a synced raw-hex view
 - **Nets**: PCAN-style named bus definitions (name + bitrate + symbol file) bound to auto-detected hardware; nets persist in the project when the device is unplugged
 - **Hardware auto-detection**: attached PCAN-USB devices are probed and hot-plug is detected live
-- **Advanced Filtering**: Filter messages by ID, data patterns, and custom criteria
+- **Advanced Filtering**: Filter messages by ID, DLC, direction, extended ID and remote frame, matching all rules or any of them
 - **Dual View Modes**: aggregated Overview and chronological Trace (virtualized for huge traces)
 - **Signal Plotting & Visualization**: Real-time and trace-based plotting of decoded CAN signals
 
@@ -19,7 +20,7 @@ A modern, cross-platform CAN/CAN FD network monitoring and analysis tool built w
 - **DBC File Parsing**: Load and parse standard DBC (Database CAN) files
 - **SYM File Parsing**: Support for SYM format files
 - **Signal Decoding**: Automatic signal extraction and decoding from loaded DBC/SYM files
-- **Signal Inspector**: View decoded signals with physical values, units, and value names
+- **Live Signal Rows**: View decoded signals with physical values, units, and value names
 
 ### Signal Plotting & Visualization
 - **Real-time Signal Plotting**: Visualize decoded CAN signals in real-time with live updating charts
@@ -61,8 +62,8 @@ A modern, cross-platform CAN/CAN FD network monitoring and analysis tool built w
 ## Prerequisites
 
 ### All Platforms
-- [Node.js](https://nodejs.org/) 18+ and pnpm
-- [Rust](https://rustup.rs/) 1.70+
+- [Node.js](https://nodejs.org/) 22.12+, which includes npm
+- [Rust](https://rustup.rs/) 1.101, installed automatically by rustup
 
 ### Linux (SocketCAN)
 ```bash
@@ -76,22 +77,40 @@ sudo ip link set up vcan0
 ```
 
 ### macOS (PCAN-USB)
-Install the MacCAN PCBUSB library (user-space driver for PCAN-USB interfaces):
+bootCAN needs macOS 12 or later and comes with the driver, UV Software's PCBUSB library. The first
+launch opens a setup screen that checks the driver and the adapter. If the driver is missing, click
+**Install driver**. This needs no password, restart or internet connection. The driver goes into
+bootCAN's own folder, `~/Library/Application Support/com.bootcan.app/drivers/pcbusb/`.
+
+Once both are ready, choose a bitrate and click **Create your first net**. bootCAN doesn't connect
+until you click **Connect**. You can also continue without an adapter and use the virtual CAN
+interfaces. To see the screen again, choose **Help → Check Setup…** in the menu.
+
+bootCAN uses its own copy of the driver if one is installed. Otherwise it uses PCBUSB 0.12.2 or
+newer from `/usr/local/lib/` or `/opt/homebrew/lib/`. It never changes the copies there. To install
+one there yourself:
 1. From https://github.com/mac-can/PCBUSB-Library/releases, download
    `macOS_Library_for_PCANUSB_*.tar.gz` for your macOS version: 0.13.1 for macOS 15 or later, 0.13
    for macOS 12 to 14. Do not take the `OS_X_` package, which is Intel only
-2. Unpack it, then in the folder that holds `libPCBUSB.<version>.dylib` run this, with the real
-   version number in place of `<version>` (the app also checks `/opt/homebrew/lib/`):
+2. Unpack it, then in the `PCBUSB` folder run this, with the real version number in place of
+   `<version>`:
 
    ```bash
    sudo mkdir -p /usr/local/lib && sudo cp libPCBUSB.<version>.dylib /usr/local/lib/libPCBUSB.dylib
    ```
 
-The app loads the library at runtime — it runs fine without it (virtual CAN only) and
+The app loads the library at runtime. It runs fine without it (virtual CAN only) and
 shows attached PCAN-USB devices automatically once the library and device are present.
 
 ### Windows (PCAN)
-- Install [PCAN-Basic API](https://www.peak-system.com/PCAN-Basic.239.0.html) (PCANBasic.dll)
+On Windows 10 or 11 with an Intel or AMD (x64) processor, the same setup screen installs the driver.
+**Install driver** downloads PEAK's official installer (about 182 MB), checks that PEAK signed it and
+runs it. Windows asks for permission. If the signature can't be confirmed, bootCAN doesn't run the
+installer and opens PEAK's website instead.
+
+On other PCs, or to install it yourself, get the device driver from
+[PEAK's website](https://www.peak-system.com/support/downloads/drivers/) with PCAN-Basic included, or
+run `winget install PEAKSystem.PEAKDrivers`. bootCAN needs the `PCANBasic.dll` that comes with it.
 
 ## Installation
 
@@ -101,13 +120,13 @@ git clone <repository-url>
 cd bootCAN
 
 # Install frontend dependencies
-pnpm install
+npm install
 
 # Run in development mode
-pnpm tauri dev
+npm run tauri dev
 
 # Build for production
-pnpm tauri build
+npm run tauri build
 ```
 
 ## Project Structure
@@ -116,18 +135,23 @@ pnpm tauri build
 bootCAN/
 ├── src/                          # React frontend
 │   ├── components/               # UI components
-│   │   ├── ChannelManager.tsx    # Multi-channel management
-│   │   ├── DbcManager.tsx       # DBC/SYM file management
-│   │   ├── FilterPanel.tsx      # Advanced filtering
-│   │   ├── MessageViewer.tsx    # Message display and decoding
+│   │   ├── Toolbar.tsx          # Recording, export, projects and updates
+│   │   ├── NetManager.tsx       # Nets, their devices and symbol files
+│   │   ├── FilterPanel.tsx      # Filter rules
+│   │   ├── MonitorWindow.tsx    # Receive list or trace above the transmit list
+│   │   ├── ReceiveList.tsx      # Overview: one row for each message ID
+│   │   ├── TraceList.tsx        # Trace: every frame in order
+│   │   ├── TraceManager.tsx     # Trace playback
+│   │   ├── TransmitTable.tsx    # Transmit list
+│   │   ├── TransmitEditor.tsx   # Transmit message editor
 │   │   ├── PlotPanel.tsx        # Signal plotting and visualization
-│   │   ├── SignalInspector.tsx  # Signal decoding viewer
 │   │   ├── SignalSelector.tsx   # Signal selection for plotting
-│   │   ├── TraceManager.tsx     # Trace logging and playback
-│   │   ├── TransmitPanel.tsx    # Message transmission
-│   │   └── Toolbar.tsx          # Main toolbar controls
+│   │   ├── SetupScreen.tsx      # Driver and adapter setup
+│   │   └── UpdateDialog.tsx     # Updates
 │   ├── stores/                   # Zustand state management
-│   │   └── canStore.ts          # Main application state
+│   │   ├── canStore.ts          # Main application state
+│   │   ├── setupStore.ts        # Setup screen state
+│   │   └── updateStore.ts       # Update state
 │   └── App.tsx                   # Main application component
 ├── src-tauri/                    # Rust backend
 │   ├── src/
@@ -136,7 +160,6 @@ bootCAN/
 │   │   │   │   ├── parser.rs    # DBC file parser
 │   │   │   │   ├── sym_parser.rs # SYM file parser
 │   │   │   │   └── models.rs    # Data models
-│   │   │   ├── trace_logger.rs   # Trace file logging
 │   │   │   ├── trace_player.rs  # Trace file playback (with parallel parsing)
 │   │   │   ├── bus_stats.rs     # Bus statistics
 │   │   │   └── message.rs       # CAN message models
@@ -155,33 +178,31 @@ bootCAN/
 
 ### Getting Started
 
-1. **Add a Channel**: Click "Add" in the Channel Manager to create a new CAN channel
-2. **Select Interface**: Choose a CAN interface (SocketCAN, PCAN, or Virtual CAN)
-3. **Configure Bitrate**: Set the CAN bus bitrate (125k, 250k, 500k, 1M)
-4. **Load DBC/SYM**: Load a DBC or SYM file for the channel to enable signal decoding
-5. **Connect**: Click "Connect" to start monitoring the CAN bus
+1. **Add a net**: Click **Add** under **Nets** in the left sidebar. A net is a named bus
+2. **Choose a device**: Pick the PCAN adapter, SocketCAN interface or virtual CAN interface for the net
+3. **Set the bitrate**: From 10 kbit/s to 1 Mbit/s
+4. **Attach a symbol file**: Click **Attach symbol file** and choose a `.dbc` or `.sym` file to decode signals
+5. **Connect**: Click **Connect** to start receiving
 
 ### Monitoring Messages
 
-- **View Messages**: Messages appear in real-time in the Message Viewer
-- **Filter Messages**: Use the Filter Panel to filter by ID, data patterns, or custom criteria
-- **Search**: Use the search box to quickly find messages by ID
-- **View Modes**: Switch between Monitor mode (statistics) and Trace mode (full history)
-- **Pause/Resume**: Pause message capture to inspect specific messages
+- **Overview**: One row for each message ID, with its count and cycle time
+- **Trace**: Every recorded frame in order
+- **Find a message**: Type an ID or name in the box above the receive list
+- **Filters**: Click **Add** under the filters in the left sidebar to filter by ID, DLC, direction, extended ID or remote frame
+- **Pause/Resume**: Pause freezes the display. A trace keeps recording
 
 ### Working with DBC/SYM Files
 
-1. **Load DBC/SYM**: Click "Load" in the DBC Manager or in a channel's DBC section
-2. **Select File**: Choose a `.dbc` or `.sym` file
-3. **View Decoded Signals**: Select a message in the Message Viewer to see decoded signals
-4. **Signal Inspector**: The right panel shows physical values, units, and value names
+1. Click **Attach symbol file** on a net and choose a `.dbc` or `.sym` file
+2. Expand a message in the receive list to see its signals with physical values, units and value names
 
 ### Transmitting Messages
 
-1. **Open Transmit Panel**: Use the right sidebar Transmit Panel
-2. **Configure Message**: Set ID, DLC, data bytes, and transmission type
-3. **Send**: Click "Send" for one-time transmission or "Start Periodic" for repeated messages
-4. **Monitor**: Transmitted messages appear in the Message Viewer with "TX" direction
+1. Click **New Message** in the transmit list below the receive list
+2. Choose the net, then set the ID, DLC, data or signal values, and the cycle time. Use 0 to send only by hand
+3. Send the message once with its send button, or click its row and press the spacebar. Start a cyclic message with its play button
+4. Sent messages appear in the trace with the direction "TX"
 
 ### Signal Plotting
 
@@ -194,7 +215,7 @@ bootCAN/
 
 **Trace File Plotting:**
 1. Switch to the **Plot** tab
-2. Load DBC/SYM files for the channels used in the trace
+2. Attach DBC/SYM files to the nets used in the trace
 3. Select signals to plot using "Add Signal"
 4. Click "Import Trace" and select a TRC or CSV file
 5. Progress bars show file loading and signal decoding progress
@@ -215,7 +236,7 @@ bootCAN/
 4. Click **Export** and choose PEAK TRC, MCAP, or CSV.
 
 **Playback:**
-1. Click "Load Trace" to select a recorded trace file
+1. Switch to **Trace** and click **Load Trace** to select a recorded trace file
 2. Use playback controls (Play, Pause, Stop)
 3. Adjust playback speed with the speed slider
 4. Monitor playback progress in the status display
@@ -223,8 +244,8 @@ bootCAN/
 ### Exporting Data
 
 - **Export Trace**: Click "Export" to write the retained trace as PEAK TRC, MCAP (`CanFrameV1`), or CSV
-- **Save Project**: Use "Save Project" to save channel configurations and loaded DBC files
-- **Load Project**: Use "Load Project" to restore a saved project
+- **Save a project**: Click **Save** to save the nets, their symbol files, the filters and the transmit list
+- **Open a project**: Click **Open** to restore a saved project
 
 ## Development
 
@@ -235,8 +256,8 @@ bootCAN/
 cd src-tauri
 cargo test
 
-# Frontend linting
-pnpm lint
+# Frontend tests
+npm test
 ```
 
 ### Building for Release
@@ -244,12 +265,12 @@ pnpm lint
 The project includes a build script to generate platform-specific releases:
 
 ```bash
-# Build for current platform (macOS on Mac, Windows on Windows)
+# Build for this Mac. On Windows, use the Windows build below
 npm run build:release
 # or
 ./build.sh
 
-# Build for macOS (generates .dmg for both Intel and Apple Silicon)
+# Build for macOS (generates a .dmg for Apple silicon)
 npm run build:macos
 # or
 ./build.sh macos
@@ -266,7 +287,7 @@ npm run build:all
 ```
 
 Built releases will be placed in the `releases/` directory:
-- **macOS**: `.dmg` files for both Intel (x86_64) and Apple Silicon (aarch64)
+- **macOS**: `.dmg` file for Apple silicon (aarch64). There is no build for Intel Macs
 - **Windows**: `.exe` installer and `.msi` package
 
 **Note**: Cross-compiling Windows builds from macOS requires:
@@ -283,7 +304,7 @@ For best results, build Windows releases on a Windows machine or use CI/CD.
 | Virtual CAN | All | ✅ Full support |
 | SocketCAN | Linux | ✅ Full support |
 | PCAN USB | Windows | ⚠️ Untested (requires PCAN-Basic; polling receive) |
-| PCAN USB | macOS | ✅ Full support (requires PCBUSB) |
+| PCAN USB | macOS | ✅ Full support (driver included) |
 
 ## File Format Support
 
@@ -297,7 +318,8 @@ For best results, build Windows releases on a Windows machine or use CI/CD.
 
 ## License
 
-MIT License - see LICENSE file for details.
+MIT License - see [LICENSE](LICENSE) for details. The CAN drivers are not part of bootCAN and have
+their own licenses - see [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ## Roadmap
 

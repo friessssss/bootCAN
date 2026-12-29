@@ -1,17 +1,20 @@
-import { useState } from "react";
-import { useCanStore, useAnyConnected } from "../stores/canStore";
+import { useEffect, useRef } from "react";
+import { useShallow } from "zustand/react/shallow";
+import { useCanStore, useAnyConnected, type CanState } from "../stores/canStore";
+import { useUpdateStore } from "../stores/updateStore";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   PlayIcon,
   PauseIcon,
   TrashIcon,
-  ArrowDownTrayIcon,
+  ArrowUpTrayIcon,
   RecordIcon,
   StopIcon,
   FolderOpenIcon,
+  SaveIcon,
 } from "./icons";
 
-type ExportFormat = "mcap" | "trc" | "csv";
+type ExportFormat = CanState["exportFormat"];
 
 const EXPORT_FORMATS: { id: ExportFormat; label: string }[] = [
   { id: "mcap", label: "MCAP" },
@@ -19,11 +22,47 @@ const EXPORT_FORMATS: { id: ExportFormat; label: string }[] = [
   { id: "csv", label: "CSV" },
 ];
 
+export const TOOLBAR_ID = "toolbar";
+
 export function Toolbar() {
-  const { isPaused, togglePause, clearMessages, viewMode, setViewMode, isRecording, toggleRecording, exportTrace, traceFrameCount, playbackFrameCount, saveProject, loadProject, viewTab, setViewTab } =
-    useCanStore();
+  const {
+    isPaused,
+    togglePause,
+    clearMessages,
+    viewMode,
+    setViewMode,
+    isRecording,
+    toggleRecording,
+    exportTrace,
+    traceFrameCount,
+    playbackFrameCount,
+    saveProject,
+    loadProject,
+    setNotice,
+    viewTab,
+    setViewTab,
+  } = useCanStore(
+    useShallow((s) => ({
+      isPaused: s.isPaused,
+      togglePause: s.togglePause,
+      clearMessages: s.clearMessages,
+      viewMode: s.viewMode,
+      setViewMode: s.setViewMode,
+      isRecording: s.isRecording,
+      toggleRecording: s.toggleRecording,
+      exportTrace: s.exportTrace,
+      traceFrameCount: s.traceFrameCount,
+      playbackFrameCount: s.playbackFrameCount,
+      saveProject: s.saveProject,
+      loadProject: s.loadProject,
+      setNotice: s.setNotice,
+      viewTab: s.viewTab,
+      setViewTab: s.setViewTab,
+    }))
+  );
   const anyConnected = useAnyConnected();
-  const [exportFormat, setExportFormat] = useState<ExportFormat>("mcap");
+  const exportFormat = useCanStore((s) => s.exportFormat);
+  const setExportFormat = useCanStore((s) => s.setExportFormat);
 
   const handleExport = async () => {
     if (traceFrameCount === 0 && (isRecording || playbackFrameCount === 0)) return;
@@ -59,7 +98,7 @@ export function Toolbar() {
         await saveProject(filePath);
       }
     } catch (error) {
-      console.error("Failed to save project:", error);
+      setNotice({ kind: "error", text: `Couldn't open the save dialog: ${error}` });
     }
   };
 
@@ -78,7 +117,7 @@ export function Toolbar() {
         await loadProject(filePath);
       }
     } catch (error) {
-      console.error("Failed to load project:", error);
+      setNotice({ kind: "error", text: `Couldn't open the file dialog: ${error}` });
     }
   };
 
@@ -89,12 +128,14 @@ export function Toolbar() {
         : "text-can-text-secondary hover:text-can-text-primary"
     }`;
 
+  // Labels go as the window gets narrower, so that everything fits down to the
+  // smallest window (1000 px), also with "Update available" shown.
   return (
-    <header className="h-12 px-3 flex items-center gap-3 bg-can-bg-secondary border-b border-can-border overflow-hidden">
+    <header id={TOOLBAR_ID} tabIndex={-1} className="h-12 px-3 flex items-center gap-2 min-[1200px]:gap-3 bg-can-bg-secondary border-b border-can-border overflow-hidden focus:outline-none">
       {/* Left - Logo & Title */}
       <div className="flex items-center gap-2 shrink-0">
         <img src="/can-icon.svg" alt="CAN" className="w-7 h-7" />
-        <h1 className="text-lg font-semibold text-can-text-primary hidden lg:block">bootCAN</h1>
+        <h1 className="text-lg font-semibold text-can-text-primary hidden min-[1500px]:block">bootCAN</h1>
       </div>
 
       <div className="w-px h-6 bg-can-border shrink-0" />
@@ -119,7 +160,7 @@ export function Toolbar() {
           title="Pause the display. A background trace keeps recording."
         >
           {isPaused ? <PlayIcon className="w-4 h-4" /> : <PauseIcon className="w-4 h-4" />}
-          <span className="hidden md:inline">{isPaused ? "Resume" : "Pause"}</span>
+          <span className="hidden min-[1200px]:inline">{isPaused ? "Resume" : "Pause"}</span>
         </button>
 
         <button
@@ -128,7 +169,7 @@ export function Toolbar() {
           title="Clear the receive list and the retained trace"
         >
           <TrashIcon className="w-4 h-4" />
-          <span className="hidden md:inline">Clear</span>
+          <span className="hidden min-[1200px]:inline">Clear</span>
         </button>
 
         <button
@@ -144,7 +185,7 @@ export function Toolbar() {
           }
         >
           {isRecording ? <StopIcon className="w-4 h-4" /> : <RecordIcon className="w-4 h-4" />}
-          <span className="hidden md:inline">{isRecording ? "Stop" : "Record"}</span>
+          <span className="hidden min-[1200px]:inline">{isRecording ? "Stop" : "Record"}</span>
         </button>
 
         <select
@@ -172,13 +213,13 @@ export function Toolbar() {
                 : "Export a CSV trace"
           }
         >
-          <ArrowDownTrayIcon className="w-4 h-4" />
-          <span className="hidden lg:inline">Export</span>
+          <ArrowUpTrayIcon className="w-4 h-4" />
+          <span className="hidden min-[1400px]:inline">Export</span>
         </button>
 
         {viewTab === "monitor" && (
           <>
-            <div className="w-px h-6 bg-can-border mx-1 shrink-0" />
+            <div className="w-px h-6 bg-can-border mx-1 shrink-0 hidden min-[1500px]:block" />
 
             {/* Receive view mode */}
             <div className="flex items-center bg-can-bg-tertiary rounded-md p-0.5 shrink-0">
@@ -198,15 +239,15 @@ export function Toolbar() {
               </button>
             </div>
 
-            <div className="w-px h-6 bg-can-border mx-1 shrink-0" />
+            <div className="w-px h-6 bg-can-border mx-1 shrink-0 hidden min-[1500px]:block" />
 
             <button
               onClick={handleSaveProject}
               className="btn btn-secondary flex items-center gap-1.5 shrink-0"
               title="Save project (nets, filters, transmit list)"
             >
-              <ArrowDownTrayIcon className="w-4 h-4" />
-              <span className="hidden lg:inline">Save</span>
+              <SaveIcon className="w-4 h-4" />
+              <span className="hidden min-[1400px]:inline">Save</span>
             </button>
 
             <button
@@ -215,15 +256,60 @@ export function Toolbar() {
               title="Open project"
             >
               <FolderOpenIcon className="w-4 h-4" />
-              <span className="hidden lg:inline">Open</span>
+              <span className="hidden min-[1400px]:inline">Open</span>
             </button>
           </>
         )}
       </div>
 
-      {/* Right - Version */}
-      <div className="text-xs text-can-text-muted ml-auto shrink-0 hidden xl:block">v{__APP_VERSION__}</div>
+      {/* Right - Update & version */}
+      <div className="flex items-center gap-2 min-[1200px]:gap-3 ml-auto shrink-0">
+        <UpdateButtons />
+      </div>
     </header>
+  );
+}
+
+/** "Update available" if there is one, and the version, which looks for one. */
+function UpdateButtons() {
+  const update = useUpdateStore((s) => s.update);
+  const checking = useUpdateStore((s) => s.checking);
+  const dialogOpen = useUpdateStore((s) => s.open);
+  const openDialog = useUpdateStore((s) => s.openDialog);
+  const checkNow = useUpdateStore((s) => s.checkNow);
+  const button = useRef<HTMLButtonElement>(null);
+
+  // Closing the dialog brings the keyboard back here.
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (wasOpen.current && !dialogOpen) button.current?.focus();
+    wasOpen.current = dialogOpen;
+  }, [dialogOpen]);
+
+  return (
+    <>
+      {update && (
+        <button
+          ref={button}
+          onClick={openDialog}
+          className="btn btn-primary shrink-0"
+          title={`bootCAN ${update.version} is available`}
+        >
+          Update available
+        </button>
+      )}
+      <button
+        onClick={checkNow}
+        className="rounded-sm text-xs text-can-text-secondary hover:text-can-text-primary shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-can-accent-blue"
+        title="Check for updates"
+        aria-label={`v${__APP_VERSION__}, check for updates`}
+      >
+        {checking ? "Checking…" : `v${__APP_VERSION__}`}
+      </button>
+      <span role="status" className="sr-only">
+        {checking ? "Checking for updates…" : ""}
+      </span>
+    </>
   );
 }
 

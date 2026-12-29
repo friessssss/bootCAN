@@ -79,6 +79,8 @@ pub struct TraceUiBatch {
 
 struct Inner {
     recording: bool,
+    /// Number of `RecordingHold`s; a trace can only start while it is 0
+    holds: usize,
     truncated: bool,
     epoch: u64,
     start_instant: Option<Instant>,
@@ -116,12 +118,23 @@ impl Default for TraceRecorder {
     }
 }
 
+/// No trace can start until this is dropped.
+#[must_use = "dropping the hold allows recording again"]
+pub struct RecordingHold(TraceRecorder);
+
+impl Drop for RecordingHold {
+    fn drop(&mut self) {
+        self.0.inner.lock().holds -= 1;
+    }
+}
+
 impl TraceRecorder {
     pub fn new() -> Self {
         Self {
             recording: Arc::new(AtomicBool::new(false)),
             inner: Arc::new(parking_lot::Mutex::new(Inner {
                 recording: false,
+                holds: 0,
                 truncated: false,
                 epoch: 0,
                 start_instant: None,
@@ -138,10 +151,25 @@ impl TraceRecorder {
         self.recording.load(Ordering::Acquire)
     }
 
+    /// Keep a trace from starting. None if one is running already: checking and
+    /// holding are one step, so a trace can't start in between.
+    pub fn hold_off(&self) -> Option<RecordingHold> {
+        let mut g = self.inner.lock();
+        if g.recording {
+            return None;
+        }
+        g.holds += 1;
+        Some(RecordingHold(self.clone()))
+    }
+
     /// Begin a new trace. Previous frames are dropped.
     /// `bases` maps channel id → that channel's timestamp at this instant.
-    pub fn start(&self, bases: HashMap<String, f64>) -> TraceStatus {
+    /// Refused, with the previous frames kept, while a hold is in place.
+    pub fn start(&self, bases: HashMap<String, f64>) -> Result<TraceStatus, String> {
         let mut g = self.inner.lock();
+        if g.holds > 0 {
+            return Err("Recording can't start while bootCAN is being updated.".to_string());
+        }
         g.epoch = g.epoch.wrapping_add(1);
         g.recording = true;
         g.truncated = false;
@@ -154,7 +182,7 @@ impl TraceRecorder {
         let status = g.status();
         drop(g);
         self.recording.store(true, Ordering::Release);
-        status
+        Ok(status)
     }
 
     /// Stop appending. Captured frames stay available for export.
@@ -356,7 +384,7 @@ mod tests {
 
         let mut bases = HashMap::new();
         bases.insert("a".to_string(), 10.0);
-        rec.start(bases);
+        rec.start(bases).unwrap();
         rec.record(&frame(0x123, 10.25, "a", "tx"));
         rec.record(&frame(0x10, 9.0, "a", "rx")); // before the base, clamps to 0
         rec.stop();
@@ -387,9 +415,47 @@ mod tests {
     }
 
     #[test]
+    fn a_trace_cannot_start_while_held_off() {
+        let rec = TraceRecorder::new();
+        rec.start(HashMap::new()).unwrap();
+        assert!(rec.hold_off().is_none());
+        rec.record(&frame(1, 0.0, "a", "rx"));
+        rec.stop();
+
+        let hold = rec.hold_off().unwrap();
+        assert!(rec.start(HashMap::new()).is_err());
+        assert!(!rec.is_recording());
+        assert_eq!(rec.status().frame_count, 1);
+
+        drop(hold);
+        rec.start(HashMap::new()).unwrap();
+        assert!(rec.is_recording());
+    }
+
+    /// Whichever comes first wins; never both.
+    #[test]
+    fn starting_and_holding_off_exclude_each_other() {
+        for _ in 0..500 {
+            let rec = TraceRecorder::new();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let starting = {
+                let (rec, barrier) = (rec.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    rec.start(HashMap::new()).is_ok()
+                })
+            };
+            barrier.wait();
+            let hold = rec.hold_off();
+            let started = starting.join().unwrap();
+            assert_ne!(started, hold.is_some());
+        }
+    }
+
+    #[test]
     fn clear_drops_frames_and_bumps_epoch() {
         let rec = TraceRecorder::new();
-        rec.start(HashMap::new());
+        rec.start(HashMap::new()).unwrap();
         rec.record(&frame(1, 0.0, "a", "rx"));
         let epoch = rec.status().epoch;
         let cleared = rec.clear(HashMap::new());

@@ -54,6 +54,13 @@ pub trait CanInterface: Send + Sync {
     /// Send a CAN frame (non-blocking; queues into the driver)
     fn send(&mut self, frame: &CanFrame) -> Result<(), String>;
 
+    /// Drop frames that are queued in the driver because the bus can't take
+    /// them now, so they aren't sent much later. Does nothing on a bus that
+    /// works, where the queue empties by itself.
+    fn discard_unsent(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Drain up to `max` pending received frames (non-blocking).
     /// An error indicates the interface is no longer usable (e.g. device
     /// unplugged), not a transient empty queue.

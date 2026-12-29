@@ -94,6 +94,17 @@ fn state_from_status(status: u32) -> u8 {
     }
 }
 
+/// Whether queued frames wait for the bus instead of being sent, for example
+/// because no other device is powered to acknowledge them.
+fn sending_is_stuck(status: u32) -> bool {
+    status
+        & (pcbusb::PCAN_ERROR_BUSOFF
+            | pcbusb::PCAN_ERROR_BUSPASSIVE
+            | pcbusb::PCAN_ERROR_XMTFULL
+            | pcbusb::PCAN_ERROR_QXMTFULL)
+        != 0
+}
+
 /// How many consecutive unexpected CAN_Read errors before the reader gives up.
 /// Unplugging the adapter produces a continuous error stream, so this trips
 /// within a few milliseconds while tolerating sporadic glitches.
@@ -286,6 +297,26 @@ impl CanInterface for PcanInterface {
         if status != pcbusb::PCAN_ERROR_OK {
             return Err(format!("PCAN send failed: {}", api.error_text(status)));
         }
+        Ok(())
+    }
+
+    fn discard_unsent(&mut self) -> Result<(), String> {
+        if !self.is_connected() {
+            return Ok(());
+        }
+        let handle = self.handle.ok_or("Invalid PCAN handle")?;
+        let api = PcbusbApi::get()?;
+        // Asked now, because `bus_state` only changes with a status message.
+        if !sending_is_stuck(unsafe { (api.can_get_status)(handle) }) {
+            return Ok(());
+        }
+        // Empties the receive queue too, but nothing useful arrives on a bus
+        // in this state. The controller itself is not reset.
+        let status = unsafe { (api.can_reset)(handle) };
+        if status != pcbusb::PCAN_ERROR_OK {
+            return Err(format!("PCAN reset failed: {}", api.error_text(status)));
+        }
+        log::info!("PCAN {} dropped its unsent frames", self.id);
         Ok(())
     }
 
@@ -596,6 +627,28 @@ mod tests {
             PcanBitrate::Baud1M
         );
         assert!(PcanBitrate::from_bps(123_456).is_err());
+    }
+
+    #[test]
+    fn frames_are_only_dropped_when_sending_is_stuck() {
+        for status in [
+            pcbusb::PCAN_ERROR_BUSOFF,
+            pcbusb::PCAN_ERROR_BUSPASSIVE,
+            pcbusb::PCAN_ERROR_XMTFULL,
+            pcbusb::PCAN_ERROR_QXMTFULL,
+            pcbusb::PCAN_ERROR_BUSPASSIVE | pcbusb::PCAN_ERROR_QRCVEMPTY,
+        ] {
+            assert!(sending_is_stuck(status), "{status:#x}");
+        }
+        for status in [
+            pcbusb::PCAN_ERROR_OK,
+            pcbusb::PCAN_ERROR_QRCVEMPTY,
+            pcbusb::PCAN_ERROR_QOVERRUN,
+            pcbusb::PCAN_ERROR_BUSLIGHT,
+            pcbusb::PCAN_ERROR_BUSHEAVY,
+        ] {
+            assert!(!sending_is_stuck(status), "{status:#x}");
+        }
     }
 
     #[test]

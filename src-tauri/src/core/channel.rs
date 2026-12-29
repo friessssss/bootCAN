@@ -8,7 +8,6 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::broadcast;
 
 /// Connection state for a CAN channel
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,18 +44,20 @@ pub struct Channel {
     pub stats: BusStats,
     interface: Option<Box<dyn CanInterface>>,
     start_time: Option<Instant>,
-    message_tx: broadcast::Sender<CanFrame>,
     filter: FilterSet,
     /// Background trace. Recording is gated inside the recorder, so this can
     /// stay attached across start/stop.
     recorder: Option<TraceRecorder>,
+    /// Number of the latest successful connection; see `connection`.
+    last_connection: u64,
+    /// Called when the driver is about to open, to stand in for a slow one.
+    #[cfg(test)]
+    pub before_open: Option<Box<dyn FnMut() + Send + Sync>>,
 }
 
 impl Channel {
     /// Create a new channel
     pub fn new(id: String) -> Self {
-        // Large capacity so the trace-logger subscriber can't lag under flood
-        let (message_tx, _) = broadcast::channel(65_536);
         Self {
             id,
             config: ChannelConfig::default(),
@@ -64,9 +65,11 @@ impl Channel {
             stats: BusStats::new(),
             interface: None,
             start_time: None,
-            message_tx,
             filter: FilterSet::default(),
             recorder: None,
+            last_connection: 0,
+            #[cfg(test)]
+            before_open: None,
         }
     }
 
@@ -75,13 +78,34 @@ impl Channel {
         self.recorder = Some(recorder);
     }
 
-    /// Get a receiver for incoming messages
-    pub fn subscribe(&self) -> broadcast::Receiver<CanFrame> {
-        self.message_tx.subscribe()
+    /// Number of the current connection, or None when not connected. Every
+    /// connection gets a new number, so background work can tell whether the
+    /// connection it was started on is still the current one.
+    pub fn connection(&self) -> Option<u64> {
+        (self.state == ChannelState::Connected).then_some(self.last_connection)
     }
 
-    /// Connect to the CAN interface
-    pub fn connect(&mut self, config: ChannelConfig) -> Result<(), String> {
+    /// Number of the latest connection, even if it has ended.
+    pub fn last_connection(&self) -> u64 {
+        self.last_connection
+    }
+
+    /// Id of the interface this channel has open. It stays open after a
+    /// receive error, until the channel is disconnected.
+    pub fn held_interface(&self) -> Option<&str> {
+        self.interface
+            .is_some()
+            .then_some(self.config.interface_id.as_str())
+    }
+
+    /// Swap the driver of a connected channel for a fake one.
+    #[cfg(test)]
+    pub fn replace_interface(&mut self, interface: Box<dyn CanInterface>) {
+        self.interface = Some(interface);
+    }
+
+    /// Connect to the CAN interface. Returns the new connection's number.
+    pub fn connect(&mut self, config: ChannelConfig) -> Result<u64, String> {
         self.state = ChannelState::Connecting;
         self.config = config.clone();
 
@@ -113,6 +137,11 @@ impl Channel {
             return Err(format!("Unknown interface type: {}", config.interface_id));
         };
 
+        #[cfg(test)]
+        if let Some(before_open) = &mut self.before_open {
+            before_open();
+        }
+
         // Store the interface and connect
         self.interface = Some(interface);
 
@@ -122,7 +151,8 @@ impl Channel {
                     self.state = ChannelState::Connected;
                     self.start_time = Some(Instant::now());
                     self.stats.reset();
-                    Ok(())
+                    self.last_connection += 1;
+                    Ok(self.last_connection)
                 }
                 Err(e) => {
                     self.state = ChannelState::Error(e.clone());
@@ -135,15 +165,15 @@ impl Channel {
         }
     }
 
-    /// Disconnect from the CAN interface
+    /// Disconnect from the CAN interface. The channel always ends up
+    /// disconnected, even if the driver reports an error.
     pub fn disconnect(&mut self) -> Result<(), String> {
-        if let Some(ref mut iface) = self.interface {
-            iface.disconnect()?;
-        }
-        self.interface = None;
         self.state = ChannelState::Disconnected;
         self.start_time = None;
-        Ok(())
+        match self.interface.take() {
+            Some(mut iface) => iface.disconnect(),
+            None => Ok(()),
+        }
     }
 
     /// Send a CAN frame
@@ -156,17 +186,15 @@ impl Channel {
             iface.send(&frame)?;
             self.stats.record_tx(frame.dlc);
 
-            // Broadcast the sent frame
-            let mut sent_frame = frame;
-            sent_frame.direction = "tx".to_string();
-            sent_frame.channel = self.id.clone();
-            if let Some(start) = self.start_time {
-                sent_frame.timestamp = start.elapsed().as_secs_f64();
-            }
             if let Some(recorder) = &self.recorder {
+                let mut sent_frame = frame;
+                sent_frame.direction = "tx".to_string();
+                sent_frame.channel = self.id.clone();
+                if let Some(start) = self.start_time {
+                    sent_frame.timestamp = start.elapsed().as_secs_f64();
+                }
                 recorder.record(&sent_frame);
             }
-            let _ = self.message_tx.send(sent_frame);
 
             Ok(())
         } else {
@@ -174,10 +202,19 @@ impl Channel {
         }
     }
 
+    /// Drop frames that the driver could not send yet; see
+    /// [`CanInterface::discard_unsent`].
+    pub fn discard_unsent(&mut self) {
+        if let Some(iface) = &mut self.interface {
+            if let Err(e) = iface.discard_unsent() {
+                log::warn!("Channel {} kept unsent frames: {}", self.id, e);
+            }
+        }
+    }
+
     /// Drain up to `max` received frames (non-blocking).
     ///
-    /// Stamps channel/direction, applies the software filter, records stats,
-    /// and broadcasts each passing frame to subscribers (trace logger).
+    /// Stamps channel/direction, records stats and applies the software filter.
     /// Driver-provided (hardware) timestamps are preserved; frames without one
     /// (timestamp == 0.0) are stamped with time-since-connect.
     ///
@@ -215,7 +252,6 @@ impl Channel {
                 recorder.record(&frame);
             }
             if self.filter.matches(&frame) {
-                let _ = self.message_tx.send(frame.clone());
                 out.push(frame);
             }
         }
@@ -277,11 +313,6 @@ impl ChannelManager {
             .as_ref()
             .and_then(|id| self.channels.get(id))
             .cloned()
-    }
-
-    /// Get the active channel ID
-    pub fn get_active_channel_id(&self) -> Option<&String> {
-        self.active_channel.as_ref()
     }
 
     /// Set the active channel
