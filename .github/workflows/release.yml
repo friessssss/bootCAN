@@ -2,6 +2,10 @@
 # v* tag is pushed, or when run manually with a tag name (the tag is then
 # created on the selected commit when the release is published). Tags
 # containing a hyphen (v0.3.0-alpha) are marked as pre-releases.
+#
+# The release stays an unpublished draft until every build has succeeded and
+# every update file has been checked. Installed copies then find the update
+# through latest.json.
 name: Release
 
 on:
@@ -11,6 +15,7 @@ on:
     inputs:
       tag:
         description: "Release tag to create, e.g. v0.3.3"
+        type: string
         required: true
 
 permissions:
@@ -22,52 +27,42 @@ jobs:
   create-release:
     runs-on: ubuntu-latest
     outputs:
-      release_id: ${{ steps.create.outputs.result }}
+      release_id: ${{ steps.create.outputs.release_id }}
+      tag: ${{ steps.create.outputs.tag }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
-      - id: create
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Versions, public update key and release notes
+      - name: Check that this can be released
+        run: node scripts/check-versions.mjs "$TAG"
+
+      - name: Create the draft release
+        id: create
         uses: actions/github-script@v7
         with:
           script: |
-            const tag = context.eventName === 'workflow_dispatch'
-              ? '${{ inputs.tag }}'
-              : context.ref.replace('refs/tags/', '');
-            const body = [
-              'bootCAN — a PCAN Explorer-style CAN bus tool: real PCAN-USB support,',
-              'combined receive/transmit window with symbolic signal decoding, Nets,',
-              'signal-level transmit editing, filtering, tracing, and signal plotting.',
-              '',
-              '### Downloads',
-              '- **macOS (Apple Silicon):** `bootCAN_*_aarch64.dmg`',
-              '- **Windows (x64):** `bootCAN_*_x64-setup.exe` (NSIS installer) or `bootCAN_*_x64_en-US.msi`',
-              '',
-              '### PCAN-USB hardware support (optional)',
-              'Without a driver the app still runs with virtual CAN interfaces.',
-              '- **macOS:** install the MacCAN PCBUSB library from https://github.com/mac-can/PCBUSB-Library/releases',
-              '  (download `macOS_Library_for_PCANUSB_*.tar.gz`, not the `OS_X_` one, which is Intel only:',
-              '  0.13.1 for macOS 15 or later, 0.13 for macOS 12 to 14). Unpack it, then in the folder that',
-              '  holds `libPCBUSB.<version>.dylib` run this, with the real version number in place of `<version>`:',
-              '  `sudo mkdir -p /usr/local/lib && sudo cp libPCBUSB.<version>.dylib /usr/local/lib/libPCBUSB.dylib`',
-              '- **Windows:** install the PEAK-System PCAN device driver from https://www.peak-system.com/',
-              '  (it provides `PCANBasic.dll`).',
-              '',
-              '### First launch',
-              'Builds are not signed with an Apple Developer ID or a Windows certificate yet.',
-              '- **macOS:** the app is ad-hoc signed. The first time, right-click bootCAN in',
-              '  Applications and choose **Open** (or **System Settings → Privacy & Security → Open Anyway**).',
-              '  If macOS still refuses, clear the quarantine flag: `xattr -cr /Applications/bootCAN.app`',
-              '- **Windows:** SmartScreen may warn on first launch; choose **More info → Run anyway**.',
-            ].join('\n');
+            const { readFileSync } = require('node:fs');
+            const tag = process.env.TAG;
             const { data } = await github.rest.repos.createRelease({
               owner: context.repo.owner,
               repo: context.repo.repo,
               tag_name: tag,
               target_commitish: context.sha,
               name: `bootCAN ${tag}`,
-              body,
+              body: readFileSync(`release-notes/${tag.slice(1)}.md`, 'utf8'),
               draft: true,
               prerelease: tag.includes('-'),
             });
-            return data.id;
+            core.setOutput('release_id', data.id);
+            core.setOutput('tag', tag);
 
   build:
     needs: create-release
@@ -84,6 +79,8 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -102,12 +99,19 @@ jobs:
         run: npm ci
 
       - name: Build and upload release assets
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Sign the updates. No other step gets these.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          tagName: ${{ needs.create-release.outputs.tag }}
           releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: ${{ matrix.args }}
+          # The builds would overwrite each other's copy. publish-release
+          # writes one for both.
+          includeUpdaterJson: false
+          args: --config src-tauri/tauri.release.conf.json ${{ matrix.args }}
 
       # An unsigned or broken signature makes macOS report the app as
       # "damaged". Fail before the release is published if it isn't valid.
@@ -121,17 +125,72 @@ jobs:
           # libPCBUSB.dylib and no PCAN devices are detected.
           codesign -d --entitlements - "$app" 2>&1 | grep -q disable-library-validation
 
-  # Publish the draft only once every platform uploaded successfully.
+  # Publish the draft only once every platform uploaded successfully and every
+  # signature is right.
   publish-release:
     needs: [create-release, build]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.create-release.outputs.tag }}
+      RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download the release files
+        uses: actions/github-script@v7
         with:
           script: |
-            await github.rest.repos.updateRelease({
+            const { mkdirSync, writeFileSync } = require('node:fs');
+            const { owner, repo } = context.repo;
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+              owner, repo, release_id: Number(process.env.RELEASE_ID), per_page: 100,
+            });
+            mkdirSync('release-files');
+            for (const { id, name } of assets) {
+              // Left over if this job runs again
+              if (name === 'latest.json') continue;
+              core.info(name);
+              const { data } = await github.rest.repos.getReleaseAsset({
+                owner, repo, asset_id: id, headers: { accept: 'application/octet-stream' },
+              });
+              writeFileSync(`release-files/${name}`, Buffer.from(data));
+            }
+
+      - name: Check the signatures and write latest.json
+        run: node scripts/latest-json.mjs release-files latest.json
+
+      - name: Upload latest.json and publish
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { readFileSync } = require('node:fs');
+            const release = {
               owner: context.repo.owner,
               repo: context.repo.repo,
-              release_id: Number('${{ needs.create-release.outputs.release_id }}'),
+              release_id: Number(process.env.RELEASE_ID),
+            };
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+              ...release, per_page: 100,
+            });
+            const old = assets.find(({ name }) => name === 'latest.json');
+            if (old) {
+              await github.rest.repos.deleteReleaseAsset({ ...context.repo, asset_id: old.id });
+            }
+            await github.rest.repos.uploadReleaseAsset({
+              ...release,
+              name: 'latest.json',
+              data: readFileSync('latest.json', 'utf8'),
+              headers: { 'content-type': 'application/json' },
+            });
+            await github.rest.repos.updateRelease({
+              ...release,
               draft: false,
+              // Installed copies look for updates in the latest release.
+              make_latest: process.env.TAG.includes('-') ? 'false' : 'true',
             });

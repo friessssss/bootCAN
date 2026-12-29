@@ -56,10 +56,16 @@ build_macos() {
     
     # Build Tauri app for macOS
     print_info "Building Tauri app for macOS (aarch64)..."
-    npm run tauri build -- --target aarch64-apple-darwin || print_warn "aarch64 build reported errors, but continuing..."
+    npm run tauri build -- --target aarch64-apple-darwin || {
+        print_error "The aarch64 build failed"
+        exit 1
+    }
     
     print_info "Building Tauri app for macOS (x86_64)..."
-    npm run tauri build -- --target x86_64-apple-darwin || print_warn "x86_64 build reported errors, but continuing..."
+    npm run tauri build -- --target x86_64-apple-darwin || {
+        print_error "The x86_64 build failed"
+        exit 1
+    }
     
     # Copy DMG files and app bundles to releases directory
     print_info "Copying macOS releases..."

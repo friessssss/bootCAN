@@ -21,6 +21,9 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Check that the versions match
+        run: node scripts/check-versions.mjs
+
       - uses: dtolnay/rust-toolchain@1.101.0
 
       - uses: swatinem/rust-cache@v2
