@@ -10,6 +10,7 @@
 pub mod download;
 #[cfg(target_os = "macos")]
 pub mod macos;
+mod shared_check;
 pub mod usb;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows;
@@ -20,6 +21,7 @@ use crate::hal::traits::{enumerate_interfaces, InterfaceInfo};
 use crate::AppState;
 use semver::Version;
 use serde::Serialize;
+pub use shared_check::SharedCheck;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Manager, State};
@@ -469,11 +471,12 @@ pub async fn get_setup_status(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<SetupStatus, String> {
-    let state = state.inner().clone();
     let config_dir = config_dir(&app)?;
-    tokio::task::spawn_blocking(move || evaluate(&probe(&state, &config_dir)))
+    let shared = state.setup_check.clone();
+    let state = state.inner().clone();
+    shared
+        .status(move || evaluate(&probe(&state, &config_dir)))
         .await
-        .map_err(|e| format!("Could not check the setup: {}", e))
 }
 
 /// Don't show the setup screen on launch again
@@ -494,7 +497,24 @@ pub async fn install_driver(
     app: AppHandle,
 ) -> Result<DriverInstall, String> {
     let _installing = begin_install(&state)?;
-    install_for_this_system(&state, app).await
+    let result = install_for_this_system(&state, app).await;
+    state.setup_check.computer_changed();
+    result
+}
+
+/// The license of the driver that comes with bootCAN, which installing it
+/// accepts. Taken from the package itself, so it needs no internet.
+#[tauri::command]
+pub async fn get_bundled_driver_license(app: AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    return tokio::task::spawn_blocking(move || macos::bundled_license(&app))
+        .await
+        .map_err(|e| format!("Could not read the license: {}", e))?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("No driver comes with bootCAN on this system.".to_string())
+    }
 }
 
 /// Cancel the running driver install. Returns false if there is none, or if

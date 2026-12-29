@@ -8,7 +8,7 @@ use crate::hal::library_search::sha256_hex;
 use crate::hal::pcbusb;
 use flate2::read::GzDecoder;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use tar::EntryType;
 use tauri::path::BaseDirectory;
@@ -53,6 +53,9 @@ pub fn package_for(os_major: u32) -> Option<&'static DriverPackage> {
     }
 }
 
+/// Path of UV Software's license in every package
+const LICENSE_FILE: &str = "PCBUSB/LICENSE";
+
 /// Folder in the drivers folder that is used while installing.
 const STAGING: &str = ".installing";
 /// Folder in the staging folder for earlier installs, each under its version.
@@ -89,6 +92,17 @@ fn install_with(
     // An interrupted install may have left it behind.
     clear_staging(&staging, drivers_dir, &rename)?;
 
+    let contents = read_package(archive, package)?;
+
+    let result = install_through(&staging, &contents, package, drivers_dir, &rename);
+    if let Err(e) = clear_staging(&staging, drivers_dir, &rename) {
+        log::warn!("{}", e);
+    }
+    result
+}
+
+/// The contents of `archive`, if they are what was published.
+fn read_package(archive: &Path, package: &DriverPackage) -> Result<Vec<u8>, String> {
     let contents =
         fs::read(archive).map_err(|e| format!("Could not read the driver package: {}", e))?;
     if sha256_hex(&contents) != package.archive_sha256 {
@@ -96,12 +110,7 @@ fn install_with(
             "The driver package inside bootCAN is damaged. Download bootCAN again.".to_string(),
         );
     }
-
-    let result = install_through(&staging, &contents, package, drivers_dir, &rename);
-    if let Err(e) = clear_staging(&staging, drivers_dir, &rename) {
-        log::warn!("{}", e);
-    }
-    result
+    Ok(contents)
 }
 
 /// Puts back every earlier install that was set aside and not replaced, then
@@ -231,17 +240,42 @@ pub fn use_own_copy(app: &AppHandle) {
     }
 }
 
-/// Installs the package for this Mac from bootCAN's own resources.
-pub fn install_bundled(app: &AppHandle) -> Result<(), String> {
-    let package = package_for_this_mac()?;
-    // As placed by tauri.macos.conf.json
-    let archive = app
-        .path()
+/// The package in bootCAN's own resources, as placed by tauri.macos.conf.json
+fn bundled_archive(app: &AppHandle, package: &DriverPackage) -> Result<PathBuf, String> {
+    app.path()
         .resolve(
             Path::new("drivers").join(package.archive),
             BaseDirectory::Resource,
         )
-        .map_err(|e| format!("Could not find the driver package: {}", e))?;
+        .map_err(|e| format!("Could not find the driver package: {}", e))
+}
+
+/// The license in the package that would be installed on this Mac.
+pub fn bundled_license(app: &AppHandle) -> Result<String, String> {
+    let package = package_for_this_mac()?;
+    license(&bundled_archive(app, package)?, package)
+}
+
+fn license(archive: &Path, package: &DriverPackage) -> Result<String, String> {
+    let failed = |e: io::Error| format!("Could not read the license: {}", e);
+
+    let contents = read_package(archive, package)?;
+    let mut archive = tar::Archive::new(GzDecoder::new(contents.as_slice()));
+    for entry in archive.entries().map_err(failed)? {
+        let mut entry = entry.map_err(failed)?;
+        if entry.path().map_err(failed)? == Path::new(LICENSE_FILE) {
+            let mut text = Vec::new();
+            entry.read_to_end(&mut text).map_err(failed)?;
+            return Ok(String::from_utf8_lossy(&text).replace("\r\n", "\n"));
+        }
+    }
+    Err("The driver package has no license file.".to_string())
+}
+
+/// Installs the package for this Mac from bootCAN's own resources.
+pub fn install_bundled(app: &AppHandle) -> Result<(), String> {
+    let package = package_for_this_mac()?;
+    let archive = bundled_archive(app, package)?;
     let dylib = install(&archive, package, &drivers_dir(app)?)?;
     log::info!(
         "Installed PCBUSB {} to {}",
@@ -556,8 +590,13 @@ mod tests {
     fn packages_that_come_with_bootcan_install() {
         let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/drivers/macos");
         for package in [&PCBUSB_0_13, &PCBUSB_0_13_1] {
+            let archive = resources.join(package.archive);
+            let license = license(&archive, package).unwrap();
+            assert!(license.contains("Copyright (C) 2013-20"), "{license}");
+            assert!(!license.contains('\r'));
+
             let dir = tempfile::tempdir().unwrap();
-            let dylib = install(&resources.join(package.archive), package, dir.path()).unwrap();
+            let dylib = install(&archive, package, dir.path()).unwrap();
             let folder = dylib.parent().unwrap();
             for file in ["LICENSE", "COPYRIGHT", "README"] {
                 assert!(folder.join(file).is_file(), "{}", file);

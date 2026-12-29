@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
-import { open as openInBrowser } from "@tauri-apps/plugin-shell";
+import { open } from "@tauri-apps/plugin-shell";
 import type { DriverInstall, InstallProgress, SetupStatus } from "../types/can";
 import { errorText, useCanStore, type Notice } from "./canStore";
 
@@ -15,6 +15,17 @@ export const LINKS = {
   peakDrivers: "https://www.peak-system.com/support/downloads/drivers/",
   releases: "https://github.com/friessssss/bootCAN/releases/latest",
 };
+
+/** Opens the address in the browser. Returns what to say if that fails. */
+export async function openInBrowser(link: keyof typeof LINKS): Promise<string | null> {
+  try {
+    await open(LINKS[link]);
+    return null;
+  } catch (error) {
+    console.error("Failed to open a link:", error);
+    return `Couldn't open your browser. The address is ${LINKS[link]}`;
+  }
+}
 
 export type InstallState =
   | { step: "idle" }
@@ -316,6 +327,10 @@ interface SetupState {
   /** Defines a net for the adapter, without connecting it. */
   createFirstNet: (bitrate: number) => Promise<void>;
   openLink: (link: keyof typeof LINKS) => Promise<void>;
+  /** UV Software's license while it is shown. It comes with bootCAN. */
+  license: string | null;
+  showMacLicense: () => Promise<void>;
+  hideLicense: () => void;
 }
 
 const CHECK_INTERVAL_MS = 2_000;
@@ -549,6 +564,7 @@ export const useSetupStore = create<SetupState>((set, get) => ({
     if (works !== null) rememberDriver(works);
     set((s) => ({
       screen: "main",
+      license: null,
       // How an install ended has been seen now.
       installState: s.installState.step === "running" ? s.installState : { step: "idle" },
     }));
@@ -570,14 +586,19 @@ export const useSetupStore = create<SetupState>((set, get) => ({
   },
 
   openLink: async (link) => {
+    const error = await openInBrowser(link);
+    if (error) useCanStore.getState().setNotice({ kind: "error", text: error });
+  },
+
+  license: null,
+  showMacLicense: async () => {
     try {
-      await openInBrowser(LINKS[link]);
+      set({ license: await invoke<string>("get_bundled_driver_license") });
     } catch (error) {
-      console.error("Failed to open a link:", error);
-      useCanStore.getState().setNotice({
-        kind: "error",
-        text: `Couldn't open your browser. The address is ${LINKS[link]}`,
-      });
+      // Not on a Mac, for example
+      console.error("Failed to read the license:", error);
+      await get().openLink("macLicense");
     }
   },
+  hideLicense: () => set({ license: null }),
 }));

@@ -12,7 +12,10 @@ use core::message::CanFrame;
 use core::trace_buffer::TraceRecorder;
 use core::trace_player::TracePlayer;
 use parking_lot::{Mutex, RwLock};
-use setup::{cancel_driver_install, finish_setup, get_setup_status, install_driver};
+use setup::{
+    cancel_driver_install, finish_setup, get_bundled_driver_license, get_setup_status,
+    install_driver, SharedCheck,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::Arc;
@@ -67,6 +70,8 @@ pub struct AppState {
     /// Cancels the running driver install. None when there is none, or when it
     /// is too late to cancel it.
     pub driver_install_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    /// The check of the driver and adapter that is running, if any
+    pub setup_check: SharedCheck,
 }
 
 impl Default for AppState {
@@ -86,6 +91,7 @@ impl Default for AppState {
             driver_restart_required: Arc::new(AtomicBool::new(false)),
             driver_install: Arc::new(TokioMutex::new(())),
             driver_install_cancel: Arc::new(Mutex::new(None)),
+            setup_check: SharedCheck::default(),
         }
     }
 }
@@ -245,6 +251,7 @@ pub fn run() {
             load_project,
             reset_session,
             get_setup_status,
+            get_bundled_driver_license,
             finish_setup,
             install_driver,
             cancel_driver_install,

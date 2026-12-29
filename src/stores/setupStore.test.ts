@@ -645,6 +645,22 @@ describe("setupStore", () => {
     expect(can().notice!.text).toContain("disk full");
   });
 
+  test("the Mac driver's license is shown without the internet", async () => {
+    answers.get_bundled_driver_license = "EULA";
+    await store().showMacLicense();
+    expect(store().license).toBe("EULA");
+    expect(openUrl).not.toHaveBeenCalled();
+    store().hideLicense();
+    expect(store().license).toBeNull();
+  });
+
+  test("a license that doesn't come with bootCAN opens in the browser", async () => {
+    answers.get_bundled_driver_license = new Error("not on this system");
+    await store().showMacLicense();
+    expect(store().license).toBeNull();
+    expect(openUrl.mock.calls).toEqual([[LINKS.macLicense]]);
+  });
+
   test("a link that can't be opened is shown", async () => {
     openUrl.mockRejectedValue("no browser");
     await store().openLink("peakDrivers");

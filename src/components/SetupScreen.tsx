@@ -26,6 +26,7 @@ export function SetupScreen() {
   const watch = useSetupStore((s) => s.watch);
   const finish = useSetupStore((s) => s.finish);
   const createFirstNet = useSetupStore((s) => s.createFirstNet);
+  const license = useSetupStore((s) => s.license);
   const hasNets = useCanStore((s) => s.nets.length > 0);
   const [bitrate, setBitrate] = useState(DEFAULT_BITRATE);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -117,9 +118,11 @@ export function SetupScreen() {
           </button>
         </div>
 
+        {license && <License text={license} />}
+
         <footer className="pt-4 border-t border-can-border space-y-2 text-xs text-can-text-secondary">
           <p>
-            Driver licenses: <Link to="macLicense">UV Software (Mac)</Link>,{" "}
+            Driver licenses: <MacLicenseLink>UV Software (Mac)</MacLicenseLink>,{" "}
             <Link to="peakLicense">PEAK-System (Windows)</Link>. bootCAN is not affiliated with
             PEAK-System, UV Software or MacCAN.
           </p>
@@ -246,9 +249,11 @@ function DriverRow({ view }: { view: SetupView }) {
           {canInstall && (
             <span className="text-xs">
               Installing means you accept{" "}
-              <Link to={status?.platform === "macos" ? "macLicense" : "peakLicense"}>
-                this license
-              </Link>
+              {status?.platform === "macos" ? (
+                <MacLicenseLink>this license</MacLicenseLink>
+              ) : (
+                <Link to="peakLicense">this license</Link>
+              )}
               .
             </span>
           )}
@@ -272,18 +277,61 @@ function DriverRow({ view }: { view: SetupView }) {
   );
 }
 
+const LINK_STYLE =
+  "rounded-sm text-can-accent-blue underline focus:outline-none focus-visible:ring-2 focus-visible:ring-can-accent-blue";
+
+interface LinkProps {
+  to: keyof typeof LINKS;
+  /** Opens it instead, for a place that shows a failure itself. */
+  open?: () => void;
+  children: React.ReactNode;
+}
+
 /** Opens in the browser. A normal link would replace the app's own window. */
-export function Link({ to, children }: { to: keyof typeof LINKS; children: React.ReactNode }) {
+export function Link({ to, open, children }: LinkProps) {
   const openLink = useSetupStore((s) => s.openLink);
   return (
     <button
       role="link"
-      onClick={() => openLink(to)}
+      onClick={open ?? (() => openLink(to))}
       title={LINKS[to]}
-      className="rounded-sm text-can-accent-blue underline focus:outline-none focus-visible:ring-2 focus-visible:ring-can-accent-blue"
+      className={LINK_STYLE}
     >
       {children}
     </button>
+  );
+}
+
+function MacLicenseLink({ children }: { children: React.ReactNode }) {
+  const showMacLicense = useSetupStore((s) => s.showMacLicense);
+  return (
+    <button onClick={showMacLicense} className={LINK_STYLE}>
+      {children}
+    </button>
+  );
+}
+
+function License({ text }: { text: string }) {
+  const hideLicense = useSetupStore((s) => s.hideLicense);
+  const region = useRef<HTMLElement>(null);
+  useEffect(() => region.current?.focus(), []);
+  return (
+    <section
+      ref={region}
+      tabIndex={-1}
+      aria-label="License of the Mac driver"
+      className="panel p-4 space-y-3 focus:outline-none"
+    >
+      <pre
+        tabIndex={0}
+        className="selectable max-h-72 overflow-y-auto whitespace-pre-wrap break-words font-mono text-xs text-can-text-primary"
+      >
+        {text}
+      </pre>
+      <button onClick={hideLicense} className="btn btn-secondary">
+        Close license
+      </button>
+    </section>
   );
 }
 
