@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useCanStore, useAnyConnected } from "../stores/canStore";
+import { useSetupStore } from "../stores/setupStore";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   PlayIcon,
@@ -9,6 +10,7 @@ import {
   RecordIcon,
   StopIcon,
   FolderOpenIcon,
+  CheckCircleIcon,
 } from "./icons";
 
 type ExportFormat = "mcap" | "trc" | "csv";
@@ -23,6 +25,7 @@ export function Toolbar() {
   const { isPaused, togglePause, clearMessages, viewMode, setViewMode, isRecording, toggleRecording, exportTrace, traceFrameCount, playbackFrameCount, saveProject, loadProject, setNotice, viewTab, setViewTab } =
     useCanStore();
   const anyConnected = useAnyConnected();
+  const openSetup = useSetupStore((s) => s.openScreen);
   const [exportFormat, setExportFormat] = useState<ExportFormat>("mcap");
 
   const handleExport = async () => {
@@ -94,7 +97,7 @@ export function Toolbar() {
       {/* Left - Logo & Title */}
       <div className="flex items-center gap-2 shrink-0">
         <img src="/can-icon.svg" alt="CAN" className="w-7 h-7" />
-        <h1 className="text-lg font-semibold text-can-text-primary hidden lg:block">bootCAN</h1>
+        <h1 className="text-lg font-semibold text-can-text-primary hidden xl:block">bootCAN</h1>
       </div>
 
       <div className="w-px h-6 bg-can-border shrink-0" />
@@ -173,7 +176,7 @@ export function Toolbar() {
           }
         >
           <ArrowDownTrayIcon className="w-4 h-4" />
-          <span className="hidden lg:inline">Export</span>
+          <span className="hidden xl:inline">Export</span>
         </button>
 
         {viewTab === "monitor" && (
@@ -206,7 +209,7 @@ export function Toolbar() {
               title="Save project (nets, filters, transmit list)"
             >
               <ArrowDownTrayIcon className="w-4 h-4" />
-              <span className="hidden lg:inline">Save</span>
+              <span className="hidden xl:inline">Save</span>
             </button>
 
             <button
@@ -215,14 +218,23 @@ export function Toolbar() {
               title="Open project"
             >
               <FolderOpenIcon className="w-4 h-4" />
-              <span className="hidden lg:inline">Open</span>
+              <span className="hidden xl:inline">Open</span>
             </button>
           </>
         )}
       </div>
 
-      {/* Right - Version */}
-      <div className="text-xs text-can-text-muted ml-auto shrink-0 hidden xl:block">v{__APP_VERSION__}</div>
+      {/* Right - Setup & version */}
+      <button
+        onClick={openSetup}
+        className="btn btn-secondary flex items-center gap-1.5 ml-auto shrink-0"
+        title="Check setup: the CAN driver and adapter"
+        aria-label="Check setup"
+      >
+        <CheckCircleIcon className="w-4 h-4" />
+        <span className="hidden min-[1320px]:inline">Check setup</span>
+      </button>
+      <div className="text-xs text-can-text-muted shrink-0 hidden xl:block">v{__APP_VERSION__}</div>
     </header>
   );
 }

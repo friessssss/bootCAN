@@ -756,3 +756,19 @@ test("a failed attach keeps the notice of a newer project that can't be read", a
   store().setNotice(null);
   await finishB(backend, opens);
 });
+
+test("addNet takes a device and bitrate, and never connects", () => {
+  const id = store().addNet({ assignedDeviceId: "pcan0", bitrate: 250000 });
+  expect(store().nets).toMatchObject([
+    { id, assignedDeviceId: "pcan0", bitrate: 250000, connectionStatus: "disconnected" },
+  ]);
+  expect(store().activeNetId).toBe(id);
+  expect(callsTo("connect_channel")).toHaveLength(0);
+});
+
+test("addNet without values keeps the defaults", () => {
+  store().addNet();
+  expect(store().nets).toMatchObject([
+    { name: "Net 1", assignedDeviceId: null, bitrate: 500000, connectionStatus: "disconnected" },
+  ]);
+});

@@ -35,6 +35,8 @@ export interface Notice {
   text: string;
   /** The parts of `text` about symbol files, so each can be cleared alone. */
   symbolFailures?: SymbolFailure[];
+  /** Adds a button that opens the setup screen. */
+  action?: "checkSetup";
 }
 
 interface SymbolFailure {
@@ -133,7 +135,8 @@ interface CanState {
   setPlaybackSpeed: (speed: number) => Promise<void>;
 
   // Nets
-  addNet: () => void;
+  /** Adds a disconnected net and returns its id. */
+  addNet: (init?: { assignedDeviceId?: string; bitrate?: number }) => string;
   removeNet: (id: string) => Promise<void>;
   updateNet: (id: string, updates: Partial<Omit<Net, "id" | "connectionStatus">>) => void;
   setActiveNet: (id: string) => void;
@@ -258,7 +261,7 @@ function rowToFramePayload(row: TransmitRow) {
   };
 }
 
-function errorText(error: unknown): string {
+export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -776,7 +779,7 @@ export const useCanStore = create<CanState>((set, get) => ({
 
   // --- Nets ---
 
-  addNet: () => {
+  addNet: (init) => {
     const id = `net_${Date.now()}`;
     set((s) => ({
       nets: [
@@ -784,14 +787,15 @@ export const useCanStore = create<CanState>((set, get) => ({
         {
           id,
           name: `Net ${s.nets.length + 1}`,
-          bitrate: 500000,
-          assignedDeviceId: null,
+          bitrate: init?.bitrate ?? 500000,
+          assignedDeviceId: init?.assignedDeviceId ?? null,
           symbolFilePath: null,
           connectionStatus: "disconnected",
         },
       ],
       activeNetId: s.activeNetId ?? id,
     }));
+    return id;
   },
 
   removeNet: async (id: string) => {

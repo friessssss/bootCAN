@@ -137,3 +137,56 @@ export interface MonitorSort {
   key: SortKey;
   dir: SortDir;
 }
+
+// --- Driver setup ---
+
+export type DriverState =
+  | "ready"
+  | "updateRecommended"
+  | "missing"
+  | "tooOld"
+  | "broken"
+  | "restartRequired"
+  | "unsupported";
+
+export type AdapterState = "none" | "waitingForDriver" | "notResponding" | "inUse" | "ready";
+
+/** What fixes the driver: bootCAN's own copy, PEAK's installer, PEAK's website or nothing. */
+export type InstallAction = "bundled" | "download" | "website" | "nothing";
+
+/** Answer of get_setup_status. */
+export interface SetupStatus {
+  /** "macos", "windows" or "linux" */
+  platform: string;
+  driver: {
+    state: DriverState;
+    version: string | null;
+    location: string | null;
+    /** Why the driver can't be used. */
+    detail: string | null;
+  };
+  adapter: {
+    state: AdapterState;
+    model: string | null;
+    firstChannelOnly: boolean;
+    /** The interface to connect to, as listed by get_interfaces. */
+    interfaceId: string | null;
+  };
+  installAction: InstallAction;
+  showOnLaunch: boolean;
+}
+
+/** Answer of install_driver. */
+export interface DriverInstall {
+  result: "installed" | "restartRequired" | "cancelled" | "notTrusted";
+  action: InstallAction;
+  message: string | null;
+}
+
+/** Payload of driver-install-progress. Windows only. */
+export interface InstallProgress {
+  phase: "downloading" | "verifying" | "installing" | "checking";
+  received: number;
+  /** Bytes to download, if known. */
+  total: number | null;
+}

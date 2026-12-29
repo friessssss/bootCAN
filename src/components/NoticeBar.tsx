@@ -1,10 +1,12 @@
 import { useCanStore } from "../stores/canStore";
+import { useSetupStore } from "../stores/setupStore";
 import { XMarkIcon } from "./icons";
 
 /** Shows the current notice until it is dismissed. */
 export function NoticeBar() {
   const notice = useCanStore((s) => s.notice);
   const setNotice = useCanStore((s) => s.setNotice);
+  const openScreen = useSetupStore((s) => s.openScreen);
   if (!notice) return null;
 
   const isError = notice.kind === "error";
@@ -20,6 +22,11 @@ export function NoticeBar() {
       <span className="selectable flex-1 min-w-0 max-h-32 overflow-y-auto whitespace-pre-line break-words">
         {notice.text}
       </span>
+      {notice.action === "checkSetup" && (
+        <button onClick={openScreen} className="btn btn-secondary py-0.5 text-xs shrink-0">
+          Check setup
+        </button>
+      )}
       <button
         onClick={() => setNotice(null)}
         className="p-0.5 shrink-0 text-can-text-secondary hover:text-can-text-primary"

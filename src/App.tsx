@@ -1,20 +1,49 @@
 import { useEffect } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useCanStore } from "./stores/canStore";
+import { useSetupStore } from "./stores/setupStore";
 import { MonitorWindow } from "./components/MonitorWindow";
 import { PlotPanel } from "./components/PlotPanel";
 import { Toolbar } from "./components/Toolbar";
 import { NoticeBar } from "./components/NoticeBar";
 import { NetManager } from "./components/NetManager";
 import { FilterPanel } from "./components/FilterPanel";
+import { SetupScreen } from "./components/SetupScreen";
 
 function App() {
   const initializeBackend = useCanStore((s) => s.initializeBackend);
   const viewTab = useCanStore((s) => s.viewTab);
+  const screen = useSetupStore((s) => s.screen);
+  const checkOnLaunch = useSetupStore((s) => s.checkOnLaunch);
 
   useEffect(() => {
     initializeBackend();
-  }, [initializeBackend]);
+    checkOnLaunch();
+  }, [initializeBackend, checkOnLaunch]);
+
+  if (screen === "starting") {
+    // Normally over before the text fades in
+    return (
+      <div className="h-screen flex items-center justify-center bg-can-bg-primary">
+        <p
+          role="status"
+          className="text-sm text-can-text-secondary animate-fade-in"
+          style={{ animationDelay: "500ms", animationFillMode: "both" }}
+        >
+          Checking your CAN setup…
+        </p>
+      </div>
+    );
+  }
+
+  if (screen === "setup") {
+    return (
+      <div className="h-screen flex flex-col bg-can-bg-primary">
+        <NoticeBar />
+        <SetupScreen />
+      </div>
+    );
+  }
 
   return (
     <div className="h-screen flex flex-col bg-can-bg-primary">

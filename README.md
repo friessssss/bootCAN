@@ -76,10 +76,14 @@ sudo ip link set up vcan0
 ```
 
 ### macOS (PCAN-USB)
-bootCAN needs macOS 12 or later and comes with the driver, UV Software's PCBUSB library. On first
-launch, click **Install driver**. This needs no password, restart or internet connection. The
-driver goes into bootCAN's own folder,
-`~/Library/Application Support/com.bootcan.app/drivers/pcbusb/`.
+bootCAN needs macOS 12 or later and comes with the driver, UV Software's PCBUSB library. The first
+launch opens a setup screen that checks the driver and the adapter. If the driver is missing, click
+**Install driver**. This needs no password, restart or internet connection. The driver goes into
+bootCAN's own folder, `~/Library/Application Support/com.bootcan.app/drivers/pcbusb/`.
+
+Once both are ready, choose a bitrate and click **Create your first net**. bootCAN doesn't connect
+until you click **Connect**. You can also continue without an adapter and use the virtual CAN
+interfaces. To see the screen again, click **Check setup** at the right of the toolbar.
 
 bootCAN uses its own copy of the driver if one is installed. Otherwise it uses PCBUSB 0.12.2 or
 newer from `/usr/local/lib/` or `/opt/homebrew/lib/`. It never changes the copies there. To install
@@ -98,7 +102,14 @@ The app loads the library at runtime. It runs fine without it (virtual CAN only)
 shows attached PCAN-USB devices automatically once the library and device are present.
 
 ### Windows (PCAN)
-- Install [PCAN-Basic API](https://www.peak-system.com/PCAN-Basic.239.0.html) (PCANBasic.dll)
+On Windows 10 or 11 with an Intel or AMD (x64) processor, the same setup screen installs the driver.
+**Install driver** downloads PEAK's official installer (about 182 MB), checks that PEAK signed it and
+runs it. Windows asks for permission. If the signature can't be confirmed, bootCAN doesn't run the
+installer and opens PEAK's website instead.
+
+On other PCs, or to install it yourself, get the device driver from
+[PEAK's website](https://www.peak-system.com/support/downloads/drivers/) with PCAN-Basic included, or
+run `winget install PEAKSystem.PEAKDrivers`. bootCAN needs the `PCANBasic.dll` that comes with it.
 
 ## Installation
 

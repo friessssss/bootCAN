@@ -45,6 +45,10 @@
       "icons/icon.png"
     ]
   },
-  "plugins": {}
+  "plugins": {
+    "shell": {
+      "open": "(?:https://github\\.com/mac-can/PCBUSB-Library/blob/main/LICENSE|https://www\\.peak-system\\.com/support/(?:eula|downloads/drivers)/)"
+    }
+  }
 }
 

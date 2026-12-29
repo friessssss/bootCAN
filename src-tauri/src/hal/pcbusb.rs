@@ -201,12 +201,7 @@ fn library_candidates() -> Vec<Candidate> {
     }]
 }
 
-#[cfg(target_os = "macos")]
-const INSTALL_HINT: &str = "Install the PCBUSB library from \
-     https://github.com/mac-can/PCBUSB-Library/releases to use PCAN-USB hardware.";
-#[cfg(target_os = "windows")]
-const INSTALL_HINT: &str = "Install the PEAK-System PCAN device driver (which \
-     includes PCANBasic.dll) from https://www.peak-system.com/ to use PCAN-USB hardware.";
+const INSTALL_HINT: &str = "Click Check setup in the toolbar to install the driver.";
 
 /// Opens one copy and checks that bootCAN can work with it. A rejected copy is
 /// closed again on return.

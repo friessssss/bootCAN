@@ -5,7 +5,7 @@ import { useCanStore } from "../stores/canStore";
 import type { InterfaceInfo, Net } from "../types/can";
 import { PencilIcon, PlusIcon, TrashIcon, XMarkIcon } from "./icons";
 
-const BITRATES = [
+export const BITRATES = [
   { value: 1_000_000, label: "1 Mbit/s" },
   { value: 800_000, label: "800 kbit/s" },
   { value: 500_000, label: "500 kbit/s" },
@@ -48,7 +48,7 @@ export function NetManager() {
           Nets
         </h3>
         <button
-          onClick={addNet}
+          onClick={() => addNet()}
           className="btn btn-secondary h-6 text-xs flex items-center gap-1"
           title="Define a new net"
         >
