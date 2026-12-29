@@ -32,6 +32,8 @@ crossbeam-channel = "0.5"
 mcap = { version = "0.19", features = ["zstd"] }
 semver = "1"
 sha2 = "0.11"
+# Lists USB devices so adapters are found before their driver is installed
+nusb = "0.2"
 
 # PCAN support via dlopen'd PCBUSB/PCANBasic library (Windows/macOS)
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]

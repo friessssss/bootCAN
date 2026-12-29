@@ -1,6 +1,9 @@
 mod commands;
 mod core;
 mod hal;
+// Nothing calls this until the setup commands are added
+#[allow(dead_code)]
+mod setup;
 
 use commands::*;
 use core::batcher::FrameBatcher;
