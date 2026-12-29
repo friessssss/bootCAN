@@ -50,6 +50,8 @@ pub struct Channel {
     /// Background trace. Recording is gated inside the recorder, so this can
     /// stay attached across start/stop.
     recorder: Option<TraceRecorder>,
+    /// Number of the latest successful connection; see `connection`.
+    last_connection: u64,
 }
 
 impl Channel {
@@ -67,6 +69,7 @@ impl Channel {
             message_tx,
             filter: FilterSet::default(),
             recorder: None,
+            last_connection: 0,
         }
     }
 
@@ -80,8 +83,26 @@ impl Channel {
         self.message_tx.subscribe()
     }
 
-    /// Connect to the CAN interface
-    pub fn connect(&mut self, config: ChannelConfig) -> Result<(), String> {
+    /// Number of the current connection, or None when not connected. Every
+    /// connection gets a new number, so background work can tell whether the
+    /// connection it was started on is still the current one.
+    pub fn connection(&self) -> Option<u64> {
+        (self.state == ChannelState::Connected).then_some(self.last_connection)
+    }
+
+    /// Number of the latest connection, even if it has ended.
+    pub fn last_connection(&self) -> u64 {
+        self.last_connection
+    }
+
+    /// Swap the driver of a connected channel for a fake one.
+    #[cfg(test)]
+    pub fn replace_interface(&mut self, interface: Box<dyn CanInterface>) {
+        self.interface = Some(interface);
+    }
+
+    /// Connect to the CAN interface. Returns the new connection's number.
+    pub fn connect(&mut self, config: ChannelConfig) -> Result<u64, String> {
         self.state = ChannelState::Connecting;
         self.config = config.clone();
 
@@ -122,7 +143,8 @@ impl Channel {
                     self.state = ChannelState::Connected;
                     self.start_time = Some(Instant::now());
                     self.stats.reset();
-                    Ok(())
+                    self.last_connection += 1;
+                    Ok(self.last_connection)
                 }
                 Err(e) => {
                     self.state = ChannelState::Error(e.clone());
@@ -135,15 +157,15 @@ impl Channel {
         }
     }
 
-    /// Disconnect from the CAN interface
+    /// Disconnect from the CAN interface. The channel always ends up
+    /// disconnected, even if the driver reports an error.
     pub fn disconnect(&mut self) -> Result<(), String> {
-        if let Some(ref mut iface) = self.interface {
-            iface.disconnect()?;
-        }
-        self.interface = None;
         self.state = ChannelState::Disconnected;
         self.start_time = None;
-        Ok(())
+        match self.interface.take() {
+            Some(mut iface) => iface.disconnect(),
+            None => Ok(()),
+        }
     }
 
     /// Send a CAN frame
@@ -277,11 +299,6 @@ impl ChannelManager {
             .as_ref()
             .and_then(|id| self.channels.get(id))
             .cloned()
-    }
-
-    /// Get the active channel ID
-    pub fn get_active_channel_id(&self) -> Option<&String> {
-        self.active_channel.as_ref()
     }
 
     /// Set the active channel

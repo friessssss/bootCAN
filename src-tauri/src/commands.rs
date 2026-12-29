@@ -1,203 +1,36 @@
 //! Tauri IPC commands for frontend-backend communication
 
 use crate::core::bus_stats::BusStats;
-use crate::core::channel::{Channel, ChannelConfig, ChannelState};
+use crate::core::channel::ChannelState;
 use crate::core::dbc::{DbcParser, DecodedSignal, SymParser};
 use crate::core::filter::FilterSet;
 use crate::core::message::{CanFrame, FramePayload};
+use crate::core::session::{self, EventEmitter};
 use crate::core::trace_buffer::{TraceStatus, TraceWindow, TRACE_UI_WINDOW};
 use crate::core::trace_export::{self, ExportFormat, TraceBus};
 use crate::core::trace_logger::{TraceFormat, TraceLogger, TraceLoggerConfig};
 use crate::core::trace_player::PlaybackState;
-use crate::hal::traits::{enumerate_interfaces, BusState, InterfaceInfo};
+use crate::hal::traits::{enumerate_interfaces, InterfaceInfo};
 use crate::AppState;
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
-/// Maximum frames drained from a channel per receive-pump tick.
-const RX_BATCH_SIZE: usize = 2048;
-
-/// Bus statistics with channel ID for per-channel tracking
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelBusStats {
-    pub channel_id: String,
-    pub bus_state: BusState,
-    #[serde(flatten)]
-    pub stats: BusStats,
+/// Forwards session events to the frontend.
+fn emitter(app: AppHandle) -> EventEmitter {
+    Arc::new(move |event, payload| {
+        if let Err(e) = app.emit(event, payload) {
+            log::error!("Failed to emit {}: {:?}", event, e);
+        }
+    })
 }
 
 /// Get list of available CAN interfaces
 #[tauri::command]
 pub async fn get_interfaces() -> Result<Vec<InterfaceInfo>, String> {
     Ok(enumerate_interfaces())
-}
-
-/// Shared connect path: connects the channel, then starts its receive pump
-/// and statistics loops.
-async fn connect_channel_impl(
-    state: &State<'_, AppState>,
-    app: &AppHandle,
-    channel_id: String,
-    interface_id: String,
-    bitrate: u32,
-) -> Result<(), String> {
-    let config = ChannelConfig {
-        interface_id: interface_id.clone(),
-        bitrate,
-        listen_only: false,
-    };
-
-    let channel = {
-        let mut manager = state.channel_manager.write();
-        let channel = manager.get_or_create_channel(&channel_id);
-        manager.set_active_channel(&channel_id);
-        channel
-    };
-
-    // Driver initialization can block for tens of milliseconds.
-    {
-        let channel = channel.clone();
-        tokio::task::spawn_blocking(move || channel.write().connect(config))
-            .await
-            .map_err(|e| e.to_string())??;
-    }
-
-    // Attach before the receive pump so a trace already running keeps this net.
-    channel
-        .write()
-        .attach_recorder(state.trace_recorder.clone());
-    if state.trace_recorder.is_recording() {
-        let ts = channel.read().get_timestamp();
-        state.trace_recorder.note_channel(&channel_id, ts);
-    }
-
-    spawn_receive_pump(
-        channel.clone(),
-        app.clone(),
-        channel_id.clone(),
-        state.frame_batcher.clone(),
-    );
-    spawn_stats_loop(channel.clone(), app.clone(), channel_id.clone(), bitrate);
-
-    log::info!(
-        "Connected channel {} to {} at {} bps",
-        channel_id,
-        interface_id,
-        bitrate
-    );
-    Ok(())
-}
-
-/// Drains received frames from the channel and pushes them into the frame
-/// batcher. Ends when the channel leaves the Connected state or the
-/// interface fails.
-fn spawn_receive_pump(
-    channel: Arc<RwLock<Channel>>,
-    app: AppHandle,
-    channel_id: String,
-    batcher: crate::core::batcher::FrameBatcher,
-) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(5));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            interval.tick().await;
-
-            let batch = {
-                let mut ch = channel.write();
-                if ch.state != ChannelState::Connected {
-                    break;
-                }
-                match ch.receive_batch(RX_BATCH_SIZE) {
-                    Ok(frames) => frames,
-                    Err(e) => {
-                        log::error!("Channel {} receive failed: {}", channel_id, e);
-                        let _ = ch.disconnect();
-                        let _ = app.emit(
-                            "channel-error",
-                            serde_json::json!({ "channelId": channel_id, "error": e }),
-                        );
-                        break;
-                    }
-                }
-            };
-
-            batcher.push_many(batch);
-        }
-
-        log::info!("Receive loop ended for channel {}", channel_id);
-    });
-}
-
-/// Emits `bus-stats` for the channel every 100 ms until it disconnects.
-fn spawn_stats_loop(
-    channel: Arc<RwLock<Channel>>,
-    app: AppHandle,
-    channel_id: String,
-    bitrate: u32,
-) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(100));
-        let mut last_bits_total = 0u64;
-        let mut last_update_time = std::time::Instant::now();
-
-        loop {
-            interval.tick().await;
-
-            let result = {
-                let mut ch = channel.write();
-
-                if ch.state != ChannelState::Connected {
-                    None
-                } else {
-                    // Bus load from the observed wire-bit rate
-                    let now = std::time::Instant::now();
-                    let elapsed = now.duration_since(last_update_time).as_secs_f64();
-
-                    if elapsed > 0.0 {
-                        let bits_delta = ch.stats.bits_total.saturating_sub(last_bits_total);
-                        let bits_per_second = bits_delta as f64 / elapsed;
-
-                        ch.stats.update_bus_load(bits_per_second, bitrate);
-
-                        last_bits_total = ch.stats.bits_total;
-                        last_update_time = now;
-                    }
-
-                    Some(ChannelBusStats {
-                        channel_id: channel_id.clone(),
-                        bus_state: ch.get_bus_state(),
-                        stats: ch.stats.clone(),
-                    })
-                }
-            };
-
-            match result {
-                Some(stats) => {
-                    let _ = app.emit("bus-stats", stats);
-                }
-                None => break,
-            }
-        }
-    });
-}
-
-/// Connect to a CAN interface (legacy - uses interface_id as channel_id)
-#[tauri::command]
-pub async fn connect(
-    state: State<'_, AppState>,
-    app: AppHandle,
-    interface_id: String,
-    bitrate: u32,
-) -> Result<(), String> {
-    connect_channel_impl(&state, &app, interface_id.clone(), interface_id, bitrate).await
 }
 
 /// Connect a specific channel by its ID
@@ -209,108 +42,30 @@ pub async fn connect_channel(
     interface_id: String,
     bitrate: u32,
 ) -> Result<(), String> {
-    connect_channel_impl(&state, &app, channel_id, interface_id, bitrate).await
-}
-
-/// Disconnect from the current CAN interface (legacy)
-#[tauri::command]
-pub async fn disconnect(state: State<'_, AppState>) -> Result<(), String> {
-    let channel = {
-        let manager = state.channel_manager.read();
-        manager.get_active_channel()
-    };
-
-    if let Some(channel) = channel {
-        // Disconnecting joins the driver's reader thread; do it off-loop.
-        let channel_id = tokio::task::spawn_blocking(move || {
-            let mut ch = channel.write();
-            let id = ch.id.clone();
-            ch.disconnect().map(|_| id)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-
-        log::info!("Disconnected from {}", channel_id);
-    }
-
-    Ok(())
+    session::connect(&state, emitter(app), &channel_id, &interface_id, bitrate).await
 }
 
 /// Disconnect a specific channel by its ID
 #[tauri::command]
 pub async fn disconnect_channel(
     state: State<'_, AppState>,
+    app: AppHandle,
     channel_id: String,
 ) -> Result<(), String> {
-    let channel = {
-        let manager = state.channel_manager.read();
-        manager.get_channel(&channel_id)
-    };
+    session::disconnect(&state, &emitter(app), &channel_id).await
+}
 
-    if let Some(channel) = channel {
-        tokio::task::spawn_blocking(move || channel.write().disconnect())
-            .await
-            .map_err(|e| e.to_string())??;
-
-        log::info!("Disconnected channel {}", channel_id);
-    }
-
+/// Stop all sending and playback and disconnect every net
+#[tauri::command]
+pub async fn go_offline(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+    drop(session::go_offline(&state, &emitter(app)).await);
     Ok(())
 }
 
 /// Send a CAN message
 #[tauri::command]
 pub async fn send_message(state: State<'_, AppState>, frame: FramePayload) -> Result<(), String> {
-    log::debug!("send_message called with frame ID: 0x{:X}", frame.id);
-
-    let channel = {
-        let mut manager = state.channel_manager.write();
-        // Use channel from frame if provided, otherwise use active channel
-        if let Some(channel_id) = &frame.channel {
-            // Get or create the channel if it doesn't exist
-            manager.get_or_create_channel(channel_id)
-        } else {
-            // If no channel specified, try active channel, or create a default one
-            // Get the active channel ID first (clone to avoid borrow issues)
-            let active_id = manager.get_active_channel_id().cloned();
-            if let Some(active_id) = active_id {
-                manager.get_or_create_channel(&active_id)
-            } else {
-                return Err("No channel specified and no active channel".to_string());
-            }
-        }
-    };
-
-    // Create base frame
-    let can_frame: CanFrame = frame.into();
-
-    // Sending is non-blocking (queues into the driver), so no offloading needed.
-    let sent_frame = {
-        let mut ch = channel.write();
-
-        // Get timestamp AFTER acquiring write lock, right before send
-        let timestamp = ch.get_timestamp();
-        let channel_id = ch.id.clone();
-
-        // Create the frame we'll emit with proper metadata
-        let mut tx_frame = can_frame.clone();
-        tx_frame.channel = channel_id;
-        tx_frame.timestamp = timestamp;
-        tx_frame.direction = "tx".to_string();
-
-        ch.send(can_frame)?;
-        tx_frame
-    };
-
-    log::debug!(
-        "Frame sent, batching event with timestamp {}",
-        sent_frame.timestamp
-    );
-
-    // Queue the sent frame for the frontend
-    state.frame_batcher.push(sent_frame);
-
-    Ok(())
+    session::send_once(&state, frame).await
 }
 
 /// Get current bus statistics
@@ -334,106 +89,11 @@ pub async fn get_bus_stats(state: State<'_, AppState>) -> Result<BusStats, Strin
 #[tauri::command]
 pub async fn start_periodic_transmit(
     state: State<'_, AppState>,
+    app: AppHandle,
     frame: FramePayload,
     interval_ms: u64,
 ) -> Result<String, String> {
-    let job_id = uuid::Uuid::new_v4().to_string();
-
-    let channel = {
-        let mut manager = state.channel_manager.write();
-        // Use channel from frame if provided, otherwise use active channel
-        if let Some(channel_id) = &frame.channel {
-            // Get or create the channel if it doesn't exist
-            manager.get_or_create_channel(channel_id)
-        } else {
-            // If no channel specified, try active channel, or create a default one
-            // Get the active channel ID first (clone to avoid borrow issues)
-            let active_id = manager.get_active_channel_id().cloned();
-            if let Some(active_id) = active_id {
-                manager.get_or_create_channel(&active_id)
-            } else {
-                return Err("No channel specified and no active channel".to_string());
-            }
-        }
-    };
-
-    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-    let shared_frame = Arc::new(RwLock::new(CanFrame::from(frame)));
-    let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
-
-    {
-        let mut jobs = state.periodic_jobs.write();
-        jobs.insert(
-            job_id.clone(),
-            crate::PeriodicJob {
-                cancel: cancel_tx,
-                frame: shared_frame.clone(),
-                count: count.clone(),
-            },
-        );
-    }
-
-    let job_id_clone = job_id.clone();
-    let periodic_jobs = state.periodic_jobs.clone();
-    let batcher = state.frame_batcher.clone();
-
-    // Spawn periodic transmit task
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
-
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    let maybe_frame = {
-                        let mut ch = channel.write();
-
-                        if ch.state != ChannelState::Connected {
-                            break;
-                        }
-
-                        // Re-read the shared frame each tick so live edits apply
-                        let frame_now = shared_frame.read().clone();
-
-                        // Get timestamp right before send
-                        let timestamp = ch.get_timestamp();
-                        let channel_id = ch.id.clone();
-
-                        // Create TX frame with proper metadata
-                        let mut tx_frame = frame_now.clone();
-                        tx_frame.channel = channel_id;
-                        tx_frame.timestamp = timestamp;
-                        tx_frame.direction = "tx".to_string();
-
-                        match ch.send(frame_now) {
-                            Ok(()) => Some(tx_frame),
-                            Err(_) => None,
-                        }
-                    };
-
-                    if let Some(tx_frame) = maybe_frame {
-                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        batcher.push(tx_frame);
-                    }
-                }
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        log::info!("Periodic transmit job {} cancelled", job_id_clone);
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Clean up job from tracker
-        {
-            let mut jobs = periodic_jobs.write();
-            jobs.remove(&job_id_clone);
-        }
-
-        log::info!("Periodic transmit job {} ended", job_id_clone);
-    });
-
-    Ok(job_id)
+    session::start_job(&state, &emitter(app), frame, interval_ms).await
 }
 
 /// Stop periodic message transmission
@@ -442,14 +102,7 @@ pub async fn stop_periodic_transmit(
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<(), String> {
-    let jobs = state.periodic_jobs.read();
-    if let Some(job) = jobs.get(&job_id) {
-        let _ = job.cancel.send(true);
-        log::info!("Sent cancel signal to job {}", job_id);
-    } else {
-        log::warn!("Job {} not found", job_id);
-    }
-
+    session::stop_job(&state, &job_id).await;
     Ok(())
 }
 
@@ -462,12 +115,7 @@ pub async fn update_periodic_transmit(
     job_id: String,
     frame: FramePayload,
 ) -> Result<(), String> {
-    let jobs = state.periodic_jobs.read();
-    let job = jobs
-        .get(&job_id)
-        .ok_or_else(|| format!("Job {} not found", job_id))?;
-    *job.frame.write() = CanFrame::from(frame);
-    Ok(())
+    session::update_job(&state, &job_id, frame)
 }
 
 /// Per-job transmit counts for all running periodic jobs.
@@ -843,34 +491,7 @@ pub async fn load_trace(
 /// Start trace playback
 #[tauri::command]
 pub async fn start_playback(state: State<'_, AppState>) -> Result<(), String> {
-    {
-        let mut player = state.trace_player.write().await;
-        player.start()?;
-    }
-
-    // Start playback loop - frames go to the frontend only, not to hardware
-    let player_clone = state.trace_player.clone();
-    let batcher = state.frame_batcher.clone();
-
-    tokio::spawn(async move {
-        loop {
-            let (frame, delay) = {
-                let mut player = player_clone.write().await;
-                match player.get_next_frame() {
-                    Some((f, d)) => (f, d),
-                    None => break,
-                }
-            };
-
-            // Wait for the delay
-            tokio::time::sleep(delay).await;
-
-            // The frame already has the correct channel set from bus mapping
-            batcher.push(frame);
-        }
-    });
-
-    Ok(())
+    session::start_playback(&state).await
 }
 
 /// Stop trace playback

@@ -10,23 +10,28 @@ use core::message::CanFrame;
 use core::trace_buffer::TraceRecorder;
 use core::trace_logger::TraceLogger;
 use core::trace_player::TracePlayer;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use tokio::sync::{watch, RwLock as TokioRwLock};
+use tokio::sync::{watch, Mutex as TokioMutex, RwLock as TokioRwLock};
+use tokio::task::JoinHandle;
 
 /// A running periodic transmit job.
 ///
 /// `frame` is shared with the transmit task so edits apply on the next tick
 /// without restarting the job; `count` tracks frames sent so far.
 pub struct PeriodicJob {
+    /// Net the job sends on
+    pub channel_id: String,
     pub cancel: watch::Sender<bool>,
     pub frame: Arc<RwLock<CanFrame>>,
     pub count: Arc<AtomicU64>,
+    pub task: JoinHandle<()>,
 }
 
-/// Application state shared across all Tauri commands
+/// Application state shared across all Tauri commands. Clones share the state.
+#[derive(Clone)]
 pub struct AppState {
     pub channel_manager: Arc<RwLock<ChannelManager>>,
     /// Active periodic transmit jobs by job id
@@ -41,6 +46,14 @@ pub struct AppState {
     pub dbc_databases: Arc<RwLock<HashMap<String, DbcDatabase>>>,
     /// Collects all frontend-bound frames; flushed as `can-message-batch`
     pub frame_batcher: FrameBatcher,
+    /// Held for writing while offline is enforced; see `core::session`
+    pub gate: Arc<TokioRwLock<()>>,
+    /// One lock per net for connecting, closing and starting jobs; see `core::session`
+    pub net_guards: Arc<Mutex<HashMap<String, Arc<TokioMutex<()>>>>>,
+    /// Receive and statistics loops of each connected net
+    pub channel_tasks: Arc<Mutex<HashMap<String, Vec<JoinHandle<()>>>>>,
+    /// Trace playback loop
+    pub playback_task: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl Default for AppState {
@@ -53,6 +66,10 @@ impl Default for AppState {
             trace_player: Arc::new(TokioRwLock::new(TracePlayer::new())),
             dbc_databases: Arc::new(RwLock::new(HashMap::new())),
             frame_batcher: FrameBatcher::new(),
+            gate: Arc::new(TokioRwLock::new(())),
+            net_guards: Arc::new(Mutex::new(HashMap::new())),
+            channel_tasks: Arc::new(Mutex::new(HashMap::new())),
+            playback_task: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -142,10 +159,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_interfaces,
-            connect,
             connect_channel,
-            disconnect,
             disconnect_channel,
+            go_offline,
             send_message,
             get_bus_stats,
             start_periodic_transmit,

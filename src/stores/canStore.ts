@@ -133,7 +133,7 @@ interface CanState {
     isRemote: boolean;
     dlc: number;
     data: number[];
-    channel?: string;
+    channel: string;
   }) => Promise<void>;
   addTransmitRow: (row: Omit<TransmitRow, "id" | "count" | "manualCount" | "paused" | "backendJobId">) => string;
   updateTransmitRow: (id: string, updates: Partial<Omit<TransmitRow, "id">>) => Promise<void>;
@@ -164,8 +164,14 @@ let unlistenTrace: UnlistenFn | null = null;
 let unlistenStats: UnlistenFn | null = null;
 let unlistenInterfaces: UnlistenFn | null = null;
 let unlistenChannelError: UnlistenFn | null = null;
+let unlistenJobsEnded: UnlistenFn | null = null;
 let txCountTimer: ReturnType<typeof setInterval> | null = null;
 let isInitialized = false;
+
+/** Rows whose cyclic job is being started, so a second click can't start another. */
+const startingRowIds = new Set<string>();
+/** Jobs that ended while a start was still waiting for its answer. */
+const endedJobIds = new Set<string>();
 
 export const TRACE_WINDOW = 20_000;
 
@@ -212,6 +218,53 @@ function rowToFramePayload(row: TransmitRow) {
     data: row.data.slice(0, row.dlc),
     channel: row.netId ?? undefined,
   };
+}
+
+async function stopJob(jobId: string) {
+  try {
+    await invoke("stop_periodic_transmit", { jobId });
+  } catch (e) {
+    console.error("Failed to stop periodic transmit:", e);
+  }
+}
+
+/** Start a paused row's cyclic job. Needs a connected net. */
+async function startRowJob(id: string) {
+  const { transmitRows, nets } = useCanStore.getState();
+  const row = transmitRows.find((r) => r.id === id);
+  if (!row || row.backendJobId || row.cycleMs <= 0 || startingRowIds.has(id)) return;
+  if (nets.find((n) => n.id === row.netId)?.connectionStatus !== "connected") {
+    console.warn("Cannot start cyclic transmit: net not connected");
+    return;
+  }
+
+  const request = { frame: rowToFramePayload(row), intervalMs: row.cycleMs };
+  startingRowIds.add(id);
+  try {
+    const jobId = await invoke<string>("start_periodic_transmit", request);
+    if (endedJobIds.has(jobId)) return;
+
+    // Never leave a job running that the list doesn't show exactly as it is.
+    const now = useCanStore.getState().transmitRows.find((r) => r.id === id);
+    const unchanged =
+      now &&
+      JSON.stringify({ frame: rowToFramePayload(now), intervalMs: now.cycleMs }) ===
+        JSON.stringify(request);
+    if (!unchanged) {
+      await stopJob(jobId);
+      return;
+    }
+    useCanStore.setState((s) => ({
+      transmitRows: s.transmitRows.map((r) =>
+        r.id === id ? { ...r, paused: false, backendJobId: jobId } : r
+      ),
+    }));
+  } catch (e) {
+    console.error("Failed to start periodic transmit:", e);
+  } finally {
+    startingRowIds.delete(id);
+    if (startingRowIds.size === 0) endedJobIds.clear();
+  }
 }
 
 export const useCanStore = create<CanState>((set, get) => ({
@@ -276,6 +329,20 @@ export const useCanStore = create<CanState>((set, get) => ({
           }));
         }
       );
+
+      // Cyclic jobs stopped by the backend: net disconnected, device lost, or
+      // going offline. They never resume by themselves.
+      unlistenJobsEnded = await listen<{ jobIds: string[] }>("periodic-jobs-ended", (event) => {
+        const ended = new Set(event.payload.jobIds);
+        if (startingRowIds.size > 0) ended.forEach((jobId) => endedJobIds.add(jobId));
+        set((s) => ({
+          transmitRows: s.transmitRows.map((r) =>
+            r.backendJobId && ended.has(r.backendJobId)
+              ? { ...r, paused: true, backendJobId: undefined }
+              : r
+          ),
+        }));
+      });
 
       // Batched frame delivery (~30 Hz): one store update per batch
       unlistenBatch = await listen<CanFrame[]>("can-message-batch", (event) => {
@@ -637,16 +704,18 @@ export const useCanStore = create<CanState>((set, get) => ({
   },
 
   removeNet: async (id: string) => {
-    const net = get().nets.find((n) => n.id === id);
-    if (net && net.connectionStatus === "connected") {
-      await get().disconnectNet(id);
-    }
+    // Whatever the status shown, the backend may be connected or connecting.
+    await get().disconnectNet(id);
     set((s) => {
       const nets = s.nets.filter((n) => n.id !== id);
       return {
         nets,
         activeNetId:
           s.activeNetId === id ? (nets.length > 0 ? nets[0].id : null) : s.activeNetId,
+        // Its messages stay in the list, without a net and stopped.
+        transmitRows: s.transmitRows.map((r) =>
+          r.netId === id ? { ...r, netId: null, paused: true, backendJobId: undefined } : r
+        ),
       };
     });
   },
@@ -661,6 +730,7 @@ export const useCanStore = create<CanState>((set, get) => ({
   connectNet: async (id: string) => {
     const net = get().nets.find((n) => n.id === id);
     if (!net || !net.assignedDeviceId) return;
+    if (net.connectionStatus === "connecting" || net.connectionStatus === "connected") return;
 
     set((s) => ({
       nets: s.nets.map((n) => (n.id === id ? { ...n, connectionStatus: "connecting" } : n)),
@@ -672,8 +742,18 @@ export const useCanStore = create<CanState>((set, get) => ({
         interfaceId: net.assignedDeviceId,
         bitrate: net.bitrate,
       });
+      const status = get().nets.find((n) => n.id === id)?.connectionStatus;
+      if (status === undefined || status === "disconnected") {
+        // Removed or disconnected while connecting
+        await get().disconnectNet(id);
+        return;
+      }
       set((s) => ({
-        nets: s.nets.map((n) => (n.id === id ? { ...n, connectionStatus: "connected" } : n)),
+        nets: s.nets.map((n) =>
+          n.id === id && n.connectionStatus === "connecting"
+            ? { ...n, connectionStatus: "connected" }
+            : n
+        ),
       }));
     } catch (error) {
       console.error("Failed to connect net:", error);
@@ -747,55 +827,38 @@ export const useCanStore = create<CanState>((set, get) => ({
     if (!row) return;
     const merged = { ...row, ...updates };
 
-    if (row.backendJobId) {
+    const jobId = row.backendJobId;
+    if (jobId) {
       const cycleChanged = updates.cycleMs !== undefined && updates.cycleMs !== row.cycleMs;
       const netChanged = updates.netId !== undefined && updates.netId !== row.netId;
       if (cycleChanged || netChanged || merged.cycleMs <= 0) {
-        // Interval/target changes restart the job
-        try {
-          await invoke("stop_periodic_transmit", { jobId: row.backendJobId });
-        } catch (e) {
-          console.error("Failed to stop periodic transmit:", e);
-        }
-        merged.backendJobId = undefined;
-        if (merged.cycleMs > 0 && !merged.paused) {
-          try {
-            merged.backendJobId = await invoke<string>("start_periodic_transmit", {
-              frame: rowToFramePayload(merged),
-              intervalMs: merged.cycleMs,
-            });
-          } catch (e) {
-            console.error("Failed to restart periodic transmit:", e);
-            merged.paused = true;
-          }
-        }
-      } else {
-        // Data-only edit: update the running job in place (no glitch)
-        try {
-          await invoke("update_periodic_transmit", {
-            jobId: row.backendJobId,
-            frame: rowToFramePayload(merged),
-          });
-        } catch (e) {
-          console.error("Failed to update periodic transmit:", e);
-        }
+        // Interval/target changes restart the job, if its net is connected
+        await stopJob(jobId);
+        set((s) => ({
+          transmitRows: s.transmitRows.map((r) =>
+            r.id === id ? { ...r, ...updates, paused: true, backendJobId: undefined } : r
+          ),
+        }));
+        if (!merged.paused) await startRowJob(id);
+        return;
+      }
+      // Data-only edit: update the running job in place (no glitch)
+      try {
+        await invoke("update_periodic_transmit", { jobId, frame: rowToFramePayload(merged) });
+      } catch (e) {
+        console.error("Failed to update periodic transmit:", e);
       }
     }
 
+    // Apply to the current row: its job may have ended in the meantime.
     set((s) => ({
-      transmitRows: s.transmitRows.map((r) => (r.id === id ? merged : r)),
+      transmitRows: s.transmitRows.map((r) => (r.id === id ? { ...r, ...updates } : r)),
     }));
   },
 
   removeTransmitRow: async (id: string) => {
     const row = get().transmitRows.find((r) => r.id === id);
-    if (row?.backendJobId) {
-      try {
-        await invoke("stop_periodic_transmit", { jobId: row.backendJobId });
-      } catch (e) {
-        console.error("Failed to stop periodic transmit:", e);
-      }
-    }
+    if (row?.backendJobId) await stopJob(row.backendJobId);
     set((s) => ({
       transmitRows: s.transmitRows.filter((r) => r.id !== id),
       selectedTransmitRowId: s.selectedTransmitRowId === id ? null : s.selectedTransmitRowId,
@@ -808,36 +871,14 @@ export const useCanStore = create<CanState>((set, get) => ({
 
     if (row.backendJobId) {
       // Running -> pause
-      try {
-        await invoke("stop_periodic_transmit", { jobId: row.backendJobId });
-      } catch (e) {
-        console.error("Failed to stop periodic transmit:", e);
-      }
+      await stopJob(row.backendJobId);
       set((s) => ({
         transmitRows: s.transmitRows.map((r) =>
           r.id === id ? { ...r, paused: true, backendJobId: undefined } : r
         ),
       }));
     } else {
-      // Paused -> run (needs a connected net)
-      const net = get().nets.find((n) => n.id === row.netId);
-      if (!net || net.connectionStatus !== "connected") {
-        console.warn("Cannot start cyclic transmit: net not connected");
-        return;
-      }
-      try {
-        const backendJobId = await invoke<string>("start_periodic_transmit", {
-          frame: rowToFramePayload(row),
-          intervalMs: row.cycleMs,
-        });
-        set((s) => ({
-          transmitRows: s.transmitRows.map((r) =>
-            r.id === id ? { ...r, paused: false, backendJobId } : r
-          ),
-        }));
-      } catch (e) {
-        console.error("Failed to start periodic transmit:", e);
-      }
+      await startRowJob(id);
     }
   },
 
@@ -1035,8 +1076,11 @@ export const cleanupCanStore = () => {
   unlistenInterfaces = null;
   unlistenChannelError?.();
   unlistenChannelError = null;
+  unlistenJobsEnded?.();
+  unlistenJobsEnded = null;
   if (txCountTimer) {
     clearInterval(txCountTimer);
     txCountTimer = null;
   }
+  isInitialized = false;
 };
