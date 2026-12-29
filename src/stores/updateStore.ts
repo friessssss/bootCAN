@@ -2,8 +2,8 @@ import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import type { UpdateInfo, UpdateProgress, UpdateState } from "../types/can";
-import { errorText, useCanStore, type Notice } from "./canStore";
-import { useSetupStore } from "./setupStore";
+import { errorText, useCanStore, type CanState, type Notice } from "./canStore";
+import { openInBrowser, useSetupStore } from "./setupStore";
 
 export type UpdateStep =
   | { step: "idle" }
@@ -21,12 +21,14 @@ export interface UpdateView {
 
 /**
  * What the update dialog offers. `state` is null until it has been read; its
- * nets are shown the way they are given.
+ * nets are shown the way they are given. `unsaved` is whether the restart could
+ * lose something that belongs in a project.
  */
 export function updateView(
   state: UpdateState | null,
   update: UpdateInfo | null,
-  progress: UpdateStep
+  progress: UpdateStep,
+  unsaved = false
 ): UpdateView {
   const warnings: string[] = [];
   if (state?.moveToApplications) {
@@ -35,6 +37,7 @@ export function updateView(
   if (state?.recording) warnings.push("Stop the recording before updating.");
   const nets = state?.connectedNets ?? [];
   if (nets.length > 0) warnings.push(`This disconnects: ${nets.join(", ")}.`);
+  if (unsaved) warnings.push("Save your project first. Unsaved changes will be lost.");
   if (state && state.traceFrames > 0) {
     warnings.push("The recorded trace will be lost. Export it first if you need it.");
   }
@@ -48,6 +51,16 @@ export function updateView(
     disabled: !update || !state || state.recording || state.moveToApplications,
     warnings,
   };
+}
+
+/** bootCAN doesn't know what has been saved, so anything there may not be. */
+export const mayLoseWork = (s: Pick<CanState, "nets" | "transmitRows">) =>
+  s.nets.length > 0 || s.transmitRows.length > 0;
+
+/** Why the state couldn't be read, unless the dialog already says it or is past it. */
+export function shownStateError(stateError: string | null, step: UpdateStep): string | null {
+  if (step.step === "installing") return null;
+  return step.step === "failed" && step.error === stateError ? null : stateError;
 }
 
 /** Whether updating would now end more than the user has agreed to. */
@@ -71,6 +84,8 @@ interface UpdateStore {
   /** Why the state couldn't be read. */
   stateError: string | null;
   step: UpdateStep;
+  /** Why the release page couldn't be opened. */
+  linkError: string | null;
 
   /**
    * Waits until setup is finished, then looks for a newer version and says if
@@ -86,6 +101,7 @@ interface UpdateStore {
   watch: () => () => void;
   /** Downloads and installs. A good install ends the app. */
   install: () => Promise<void>;
+  openReleasePage: () => Promise<void>;
 }
 
 const READ_INTERVAL_MS = 2_000;
@@ -151,6 +167,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
   state: null,
   stateError: null,
   step: { step: "idle" },
+  linkError: null,
 
   checkOnLaunch: async () => {
     // React StrictMode calls effects twice
@@ -189,7 +206,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     if (get().open) return;
     // Nothing read before now counts.
     oldestRead = startedRead + 1;
-    set({ open: true, state: null, stateError: null });
+    set({ open: true, state: null, stateError: null, linkError: null });
   },
 
   closeDialog: () => {
@@ -221,9 +238,10 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
   install: async () => {
     const { state: agreed, update, step } = get();
     if (!agreed || updateView(agreed, update, step).disabled) return;
-    set({ step: { step: "downloading", progress: null, thenInstall: true } });
+    set({ step: { step: "downloading", progress: null, thenInstall: true }, linkError: null });
 
     let unlisten: UnlistenFn | undefined;
+    let connected: string[];
     try {
       unlisten = await listen<UpdateProgress>("update-progress", ({ payload }) =>
         set((s) =>
@@ -240,6 +258,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
         set({ step: { step: "idle" } });
         return;
       }
+      connected = now.connectedNets;
     } catch (error) {
       set({ step: { step: "failed", error: errorText(error), netsLost: false } });
       return;
@@ -252,9 +271,14 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       // Only answers if it failed. `went-offline` disconnects the nets shown.
       await invoke("install_update");
     } catch (error) {
-      const now = await readState().catch(() => null);
-      const netsLost = agreed.connectedNets.length > 0 && now?.connectedNets.length === 0;
+      // The button depends on it. If it can't be read, the dialog says why.
+      await readState().catch(() => {});
+      const netsLost = useCanStore
+        .getState()
+        .nets.some((n) => connected.includes(n.id) && n.connectionStatus === "disconnected");
       set({ step: { step: "failed", error: errorText(error), netsLost } });
     }
   },
+
+  openReleasePage: async () => set({ linkError: await openInBrowser("releases") }),
 }));

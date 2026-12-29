@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type { ConnectionStatus, Net, UpdateState } from "../types/can";
+import type { ConnectionStatus, Net, TransmitRow, UpdateState } from "../types/can";
 
 const { invoke, openUrl, listeners } = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
@@ -18,7 +18,13 @@ vi.mock("@tauri-apps/plugin-shell", () => ({ open: openUrl }));
 
 import { cleanupCanStore, useCanStore } from "./canStore";
 import { LINKS, useSetupStore } from "./setupStore";
-import { updateView, useUpdateStore, type UpdateStep } from "./updateStore";
+import {
+  mayLoseWork,
+  shownStateError,
+  updateView,
+  useUpdateStore,
+  type UpdateStep,
+} from "./updateStore";
 
 const UPDATE = { version: "0.4.1", notes: "Fixes" };
 const IDLE: UpdateStep = { step: "idle" };
@@ -63,6 +69,27 @@ describe("updateView", () => {
     const view = updateView(state({ traceFrames: 1 }), UPDATE, IDLE);
     expect(view.disabled).toBe(false);
     expect(view.warnings).toEqual([TRACE_LOST]);
+  });
+
+  test("work that may not be saved is only a warning", () => {
+    const view = updateView(state(), UPDATE, IDLE, true);
+    expect(view.disabled).toBe(false);
+    expect(view.warnings).toEqual(["Save your project first. Unsaved changes will be lost."]);
+  });
+
+  test("any net or message may not be saved", () => {
+    const none = { nets: [], transmitRows: [] };
+    expect(mayLoseWork(none)).toBe(false);
+    expect(mayLoseWork({ ...none, nets: [{} as Net] })).toBe(true);
+    expect(mayLoseWork({ ...none, transmitRows: [{} as TransmitRow] })).toBe(true);
+  });
+
+  test("the same error is never shown twice", () => {
+    const failed: UpdateStep = { step: "failed", error: "No location.", netsLost: false };
+    expect(shownStateError("No location.", failed)).toBeNull();
+    expect(shownStateError("Something else.", failed)).toBe("Something else.");
+    expect(shownStateError("No location.", IDLE)).toBe("No location.");
+    expect(shownStateError("No location.", { step: "installing" })).toBeNull();
   });
 
   test("a disk image is in the way", () => {
@@ -430,10 +457,34 @@ describe("store", () => {
       expect(store().step).toMatchObject({ step: "failed", error: "The download failed." });
     });
 
+    test("lost nets are named even if the state can't be read afterwards", async () => {
+      await can().initializeBackend();
+      useCanStore.setState({ nets: [net("a")] });
+      await openDialog({ connectedNets: ["a"] });
+      answers.install_update = () => {
+        answers.get_update_state = new Error("no location");
+        listeners.get("went-offline")!({ payload: null });
+        return new Error("no space");
+      };
+      await store().install();
+      expect(store().step).toEqual({ step: "failed", error: "no space", netsLost: true });
+    });
+
     test("the release page can be opened", async () => {
       expect(LINKS.releases).toBe("https://github.com/friessssss/bootCAN/releases/latest");
-      await useSetupStore.getState().openLink("releases");
+      await store().openReleasePage();
       expect(openUrl.mock.calls).toEqual([[LINKS.releases]]);
+      expect(store().linkError).toBeNull();
+    });
+
+    test("a release page that can't be opened is shown in the dialog", async () => {
+      openUrl.mockRejectedValue("no browser");
+      await store().openReleasePage();
+      expect(store().linkError).toContain(LINKS.releases);
+      expect(can().notice).toBeNull();
+      // Gone the next time
+      store().openDialog();
+      expect(store().linkError).toBeNull();
     });
   });
 });

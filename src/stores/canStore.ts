@@ -46,7 +46,7 @@ interface SymbolFailure {
   text: string;
 }
 
-interface CanState {
+export interface CanState {
   notice: Notice | null;
 
   // Detected hardware / virtual interfaces (auto-updated on hot-plug)

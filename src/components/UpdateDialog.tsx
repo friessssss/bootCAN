@@ -1,15 +1,18 @@
 import { useEffect, useRef } from "react";
-import { useNetName } from "../stores/canStore";
+import { useCanStore, useNetName } from "../stores/canStore";
 import { downloadProgress } from "../stores/setupStore";
-import { updateView, useUpdateStore } from "../stores/updateStore";
+import { mayLoseWork, shownStateError, updateView, useUpdateStore } from "../stores/updateStore";
 import { Link } from "./SetupScreen";
 
 /** Offers the update that was found. Shown while the update store says so. */
 export function UpdateDialog() {
   const update = useUpdateStore((s) => s.update);
   const state = useUpdateStore((s) => s.state);
-  const stateError = useUpdateStore((s) => s.stateError);
   const step = useUpdateStore((s) => s.step);
+  const stateError = useUpdateStore((s) => shownStateError(s.stateError, s.step));
+  const linkError = useUpdateStore((s) => s.linkError);
+  const openReleasePage = useUpdateStore((s) => s.openReleasePage);
+  const unsaved = useCanStore(mayLoseWork);
   const watch = useUpdateStore((s) => s.watch);
   const install = useUpdateStore((s) => s.install);
   const closeDialog = useUpdateStore((s) => s.closeDialog);
@@ -39,7 +42,8 @@ export function UpdateDialog() {
   const { button, disabled, warnings } = updateView(
     state && { ...state, connectedNets: state.connectedNets.map(netName) },
     update,
-    step
+    step,
+    unsaved
   );
   const installing = step.step === "installing";
   const progress =
@@ -111,7 +115,7 @@ export function UpdateDialog() {
             </div>
           )}
 
-          {stateError && !installing && (
+          {stateError && (
             <p role="alert" className="selectable break-words text-can-text-primary">
               Couldn't check whether bootCAN can be updated now: {stateError}
             </p>
@@ -124,8 +128,16 @@ export function UpdateDialog() {
               </div>
               <p>
                 You still have version {__APP_VERSION__}. You can also get the new one from the{" "}
-                <Link to="releases">release page</Link>.
+                <Link to="releases" open={openReleasePage}>
+                  release page
+                </Link>
+                .
               </p>
+              {linkError && (
+                <p role="alert" className="selectable break-words text-can-text-primary">
+                  {linkError}
+                </p>
+              )}
             </div>
           )}
         </div>
