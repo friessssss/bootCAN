@@ -656,7 +656,7 @@ export function PlotPanel() {
         {loadedTraceFile && (
           <>
             <span className="text-xs text-can-text-muted truncate max-w-xs">
-              {loadedTraceFile.split("/").pop() || loadedTraceFile}
+              {loadedTraceFile.split(/[\\/]/).pop() || loadedTraceFile}
             </span>
             {playbackState === "playing" && (
               <span className="text-xs text-can-accent-green flex items-center gap-1">

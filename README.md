@@ -1,6 +1,7 @@
 # bootCAN
 
-A modern, cross-platform CAN/CAN FD network monitoring and analysis tool built with Rust and React.
+A modern, cross-platform CAN network monitoring and analysis tool built with Rust and React.
+It sends and receives classic CAN frames. CAN FD is not supported yet.
 
 **Version 0.3.2**
 
@@ -11,7 +12,7 @@ A modern, cross-platform CAN/CAN FD network monitoring and analysis tool built w
 - **Signal-level transmit editing**: compose payloads by typing physical signal values (with enum dropdowns); bytes are encoded through the symbol file, with a synced raw-hex view
 - **Nets**: PCAN-style named bus definitions (name + bitrate + symbol file) bound to auto-detected hardware; nets persist in the project when the device is unplugged
 - **Hardware auto-detection**: attached PCAN-USB devices are probed and hot-plug is detected live
-- **Advanced Filtering**: Filter messages by ID, data patterns, and custom criteria
+- **Advanced Filtering**: Filter messages by ID, DLC, direction, extended ID and remote frame, matching all rules or any of them
 - **Dual View Modes**: aggregated Overview and chronological Trace (virtualized for huge traces)
 - **Signal Plotting & Visualization**: Real-time and trace-based plotting of decoded CAN signals
 
@@ -19,7 +20,7 @@ A modern, cross-platform CAN/CAN FD network monitoring and analysis tool built w
 - **DBC File Parsing**: Load and parse standard DBC (Database CAN) files
 - **SYM File Parsing**: Support for SYM format files
 - **Signal Decoding**: Automatic signal extraction and decoding from loaded DBC/SYM files
-- **Signal Inspector**: View decoded signals with physical values, units, and value names
+- **Live Signal Rows**: View decoded signals with physical values, units, and value names
 
 ### Signal Plotting & Visualization
 - **Real-time Signal Plotting**: Visualize decoded CAN signals in real-time with live updating charts
@@ -134,18 +135,23 @@ npm run tauri build
 bootCAN/
 ├── src/                          # React frontend
 │   ├── components/               # UI components
-│   │   ├── ChannelManager.tsx    # Multi-channel management
-│   │   ├── DbcManager.tsx       # DBC/SYM file management
-│   │   ├── FilterPanel.tsx      # Advanced filtering
-│   │   ├── MessageViewer.tsx    # Message display and decoding
+│   │   ├── Toolbar.tsx          # Recording, export, projects, setup and updates
+│   │   ├── NetManager.tsx       # Nets, their devices and symbol files
+│   │   ├── FilterPanel.tsx      # Filter rules
+│   │   ├── MonitorWindow.tsx    # Receive list or trace above the transmit list
+│   │   ├── ReceiveList.tsx      # Overview: one row for each message ID
+│   │   ├── TraceList.tsx        # Trace: every frame in order
+│   │   ├── TraceManager.tsx     # Trace playback
+│   │   ├── TransmitTable.tsx    # Transmit list
+│   │   ├── TransmitEditor.tsx   # Transmit message editor
 │   │   ├── PlotPanel.tsx        # Signal plotting and visualization
-│   │   ├── SignalInspector.tsx  # Signal decoding viewer
 │   │   ├── SignalSelector.tsx   # Signal selection for plotting
-│   │   ├── TraceManager.tsx     # Trace logging and playback
-│   │   ├── TransmitPanel.tsx    # Message transmission
-│   │   └── Toolbar.tsx          # Main toolbar controls
+│   │   ├── SetupScreen.tsx      # Driver and adapter setup
+│   │   └── UpdateDialog.tsx     # Updates
 │   ├── stores/                   # Zustand state management
-│   │   └── canStore.ts          # Main application state
+│   │   ├── canStore.ts          # Main application state
+│   │   ├── setupStore.ts        # Setup screen state
+│   │   └── updateStore.ts       # Update state
 │   └── App.tsx                   # Main application component
 ├── src-tauri/                    # Rust backend
 │   ├── src/
@@ -172,33 +178,31 @@ bootCAN/
 
 ### Getting Started
 
-1. **Add a Channel**: Click "Add" in the Channel Manager to create a new CAN channel
-2. **Select Interface**: Choose a CAN interface (SocketCAN, PCAN, or Virtual CAN)
-3. **Configure Bitrate**: Set the CAN bus bitrate (125k, 250k, 500k, 1M)
-4. **Load DBC/SYM**: Load a DBC or SYM file for the channel to enable signal decoding
-5. **Connect**: Click "Connect" to start monitoring the CAN bus
+1. **Add a net**: Click **Add** under **Nets** in the left sidebar. A net is a named bus
+2. **Choose a device**: Pick the PCAN adapter, SocketCAN interface or virtual CAN interface for the net
+3. **Set the bitrate**: From 10 kbit/s to 1 Mbit/s
+4. **Attach a symbol file**: Click **Attach symbol file** and choose a `.dbc` or `.sym` file to decode signals
+5. **Connect**: Click **Connect** to start receiving
 
 ### Monitoring Messages
 
-- **View Messages**: Messages appear in real-time in the Message Viewer
-- **Filter Messages**: Use the Filter Panel to filter by ID, data patterns, or custom criteria
-- **Search**: Use the search box to quickly find messages by ID
-- **View Modes**: Switch between Monitor mode (statistics) and Trace mode (full history)
-- **Pause/Resume**: Pause message capture to inspect specific messages
+- **Overview**: One row for each message ID, with its count and cycle time
+- **Trace**: Every recorded frame in order
+- **Find a message**: Type an ID or name in the box above the receive list
+- **Filters**: Click **Add** under the filters in the left sidebar to filter by ID, DLC, direction, extended ID or remote frame
+- **Pause/Resume**: Pause freezes the display. A trace keeps recording
 
 ### Working with DBC/SYM Files
 
-1. **Load DBC/SYM**: Click "Load" in the DBC Manager or in a channel's DBC section
-2. **Select File**: Choose a `.dbc` or `.sym` file
-3. **View Decoded Signals**: Select a message in the Message Viewer to see decoded signals
-4. **Signal Inspector**: The right panel shows physical values, units, and value names
+1. Click **Attach symbol file** on a net and choose a `.dbc` or `.sym` file
+2. Expand a message in the receive list to see its signals with physical values, units and value names
 
 ### Transmitting Messages
 
-1. **Open Transmit Panel**: Use the right sidebar Transmit Panel
-2. **Configure Message**: Set ID, DLC, data bytes, and transmission type
-3. **Send**: Click "Send" for one-time transmission or "Start Periodic" for repeated messages
-4. **Monitor**: Transmitted messages appear in the Message Viewer with "TX" direction
+1. Click **New Message** in the transmit list below the receive list
+2. Choose the net, then set the ID, DLC, data or signal values, and the cycle time. Use 0 to send only by hand
+3. Send the message once with its send button, or select it and press the spacebar. Start a cyclic message with its play button
+4. Sent messages appear in the trace with the direction "TX"
 
 ### Signal Plotting
 
@@ -211,7 +215,7 @@ bootCAN/
 
 **Trace File Plotting:**
 1. Switch to the **Plot** tab
-2. Load DBC/SYM files for the channels used in the trace
+2. Attach DBC/SYM files to the nets used in the trace
 3. Select signals to plot using "Add Signal"
 4. Click "Import Trace" and select a TRC or CSV file
 5. Progress bars show file loading and signal decoding progress
@@ -232,7 +236,7 @@ bootCAN/
 4. Click **Export** and choose PEAK TRC, MCAP, or CSV.
 
 **Playback:**
-1. Click "Load Trace" to select a recorded trace file
+1. Switch to **Trace** and click **Load Trace** to select a recorded trace file
 2. Use playback controls (Play, Pause, Stop)
 3. Adjust playback speed with the speed slider
 4. Monitor playback progress in the status display
@@ -240,8 +244,8 @@ bootCAN/
 ### Exporting Data
 
 - **Export Trace**: Click "Export" to write the retained trace as PEAK TRC, MCAP (`CanFrameV1`), or CSV
-- **Save Project**: Use "Save Project" to save channel configurations and loaded DBC files
-- **Load Project**: Use "Load Project" to restore a saved project
+- **Save a project**: Click **Save** to save the nets, their symbol files, the filters and the transmit list
+- **Open a project**: Click **Open** to restore a saved project
 
 ## Development
 
@@ -261,12 +265,12 @@ npm test
 The project includes a build script to generate platform-specific releases:
 
 ```bash
-# Build for current platform (macOS on Mac, Windows on Windows)
+# Build for this Mac. On Windows, use the Windows build below
 npm run build:release
 # or
 ./build.sh
 
-# Build for macOS (generates .dmg for both Intel and Apple Silicon)
+# Build for macOS (generates a .dmg for Apple silicon)
 npm run build:macos
 # or
 ./build.sh macos
@@ -283,7 +287,7 @@ npm run build:all
 ```
 
 Built releases will be placed in the `releases/` directory:
-- **macOS**: `.dmg` files for both Intel (x86_64) and Apple Silicon (aarch64)
+- **macOS**: `.dmg` file for Apple silicon (aarch64). There is no build for Intel Macs
 - **Windows**: `.exe` installer and `.msi` package
 
 **Note**: Cross-compiling Windows builds from macOS requires:
