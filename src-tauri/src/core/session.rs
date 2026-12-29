@@ -4,7 +4,10 @@
 //!
 //! 1. The offline gate (`AppState::gate`). Connecting, sending and starting a
 //!    job hold it for reading; going offline holds it for writing, so nothing
-//!    can start until the `OfflineGuard` is dropped.
+//!    can start until the `OfflineGuard` is dropped. A slow connect can keep
+//!    the gate for a while, so going offline first counts itself in
+//!    `AppState::offline_requests`. From then on every new start is refused,
+//!    including one that is past the gate but not yet running.
 //! 2. The net guard (`AppState::net_guards`). Connecting, closing and starting
 //!    a job on one net happen one at a time. Without it, a job could check the
 //!    connection while the net is closing, then register after the clean-up
@@ -23,7 +26,7 @@ use crate::hal::traits::BusState;
 use crate::{AppState, PeriodicJob};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
@@ -36,6 +39,7 @@ pub type EventEmitter = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 const RX_BATCH_SIZE: usize = 2048;
 
 const NOT_CONNECTED: &str = "Net is not connected";
+const GOING_OFFLINE: &str = "bootCAN is going offline";
 
 /// Bus statistics with channel ID for per-channel tracking
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,15 +55,41 @@ pub struct ChannelBusStats {
 #[must_use = "dropping the guard allows connecting and sending again"]
 pub struct OfflineGuard {
     _gate: OwnedRwLockWriteGuard<()>,
+    _request: OfflineRequest,
 }
 
-/// Fails once going offline has begun, even while it still waits for others.
+/// Counted in `AppState::offline_requests` until dropped.
+struct OfflineRequest(Arc<AtomicUsize>);
+
+impl OfflineRequest {
+    fn new(state: &AppState) -> Self {
+        state.offline_requests.fetch_add(1, Ordering::SeqCst);
+        Self(state.offline_requests.clone())
+    }
+}
+
+impl Drop for OfflineRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Fails once going offline has been requested, even while it still waits for
+/// others. Anything that waits after entering the gate must check again.
+fn refuse_when_going_offline(state: &AppState) -> Result<(), String> {
+    if state.offline_requests.load(Ordering::SeqCst) > 0 {
+        return Err(GOING_OFFLINE.to_string());
+    }
+    Ok(())
+}
+
 fn enter_gate(state: &AppState) -> Result<OwnedRwLockReadGuard<()>, String> {
+    refuse_when_going_offline(state)?;
     state
         .gate
         .clone()
         .try_read_owned()
-        .map_err(|_| "bootCAN is going offline".to_string())
+        .map_err(|_| GOING_OFFLINE.to_string())
 }
 
 fn net_guard(state: &AppState, channel_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -71,18 +101,22 @@ fn net_guard(state: &AppState, channel_id: &str) -> Arc<tokio::sync::Mutex<()>> 
         .clone()
 }
 
-/// The existing channel a frame names. There is no fallback: a frame without
-/// a net is never sent.
-fn channel_for(state: &AppState, frame: &FramePayload) -> Result<Arc<RwLock<Channel>>, String> {
+/// The net a frame names and its existing channel. There is no fallback: a
+/// frame without a net is never sent.
+fn channel_for<'a>(
+    state: &AppState,
+    frame: &'a FramePayload,
+) -> Result<(&'a str, Arc<RwLock<Channel>>), String> {
     let channel_id = frame
         .channel
         .as_deref()
         .ok_or("Choose a net for this message")?;
-    state
+    let channel = state
         .channel_manager
         .read()
         .get_channel(channel_id)
-        .ok_or_else(|| NOT_CONNECTED.to_string())
+        .ok_or(NOT_CONNECTED)?;
+    Ok((channel_id, channel))
 }
 
 /// Connect a net and start its receive and statistics loops.
@@ -163,7 +197,7 @@ pub async fn connect(
 }
 
 /// Disconnect a net after stopping its cyclic messages. Waits for a connect
-/// in progress. Unknown and offline nets are fine.
+/// in progress on this net, never on another. Unknown and offline nets are fine.
 pub async fn disconnect(
     state: &AppState,
     emit: &EventEmitter,
@@ -180,18 +214,7 @@ pub async fn disconnect(
 /// must hold the net guard. Repeating it is harmless: jobs and tasks are
 /// removed when first taken, so each job is reported once.
 async fn close_net(state: &AppState, emit: &EventEmitter, channel_id: &str) -> Result<(), String> {
-    let jobs = take_jobs(state, |_, job| job.channel_id == channel_id);
-    if !jobs.is_empty() {
-        let mut job_ids = Vec::with_capacity(jobs.len());
-        for (job_id, task) in jobs {
-            let _ = task.await;
-            job_ids.push(job_id);
-        }
-        emit(
-            "periodic-jobs-ended",
-            serde_json::json!({ "jobIds": job_ids }),
-        );
-    }
+    end_jobs(state, emit, |job| job.channel_id == channel_id).await;
 
     let channel = state.channel_manager.read().get_channel(channel_id);
     let result = match channel {
@@ -209,6 +232,23 @@ async fn close_net(state: &AppState, emit: &EventEmitter, channel_id: &str) -> R
         let _ = task.await;
     }
     result
+}
+
+/// Stop matching jobs, wait until they can send nothing more, and report them.
+async fn end_jobs(state: &AppState, emit: &EventEmitter, matches: impl Fn(&PeriodicJob) -> bool) {
+    let jobs = take_jobs(state, |_, job| matches(job));
+    if jobs.is_empty() {
+        return;
+    }
+    let mut job_ids = Vec::with_capacity(jobs.len());
+    for (job_id, task) in jobs {
+        let _ = task.await;
+        job_ids.push(job_id);
+    }
+    emit(
+        "periodic-jobs-ended",
+        serde_json::json!({ "jobIds": job_ids }),
+    );
 }
 
 /// Remove matching jobs and tell them to stop. The caller awaits the handles.
@@ -233,14 +273,18 @@ fn take_jobs(
 }
 
 /// Stop every cyclic message, disconnect every net and stop playback.
-/// Waits for connects and sends already in progress.
+/// Cyclic messages stop at once; only then does this wait for connects and
+/// sends already in progress.
 pub async fn go_offline(state: &AppState, emit: &EventEmitter) -> OfflineGuard {
-    let gate = state.gate.clone().write_owned().await;
+    // Refuse new starts before stopping jobs, so none can slip in between.
+    let request = OfflineRequest::new(state);
+    end_jobs(state, emit, |_| true).await;
 
-    // Stop all sending first; closing the nets one by one can take a while.
-    for job in state.periodic_jobs.read().values() {
-        let _ = job.cancel.send(true);
-    }
+    let gate = state.gate.clone().write_owned().await;
+    // Catch any start that was already under way. Do it before closing the
+    // nets one by one, which can take a while.
+    end_jobs(state, emit, |_| true).await;
+
     let channel_ids = state.channel_manager.read().get_channel_ids();
     for channel_id in channel_ids {
         if let Err(e) = disconnect(state, emit, &channel_id).await {
@@ -255,7 +299,10 @@ pub async fn go_offline(state: &AppState, emit: &EventEmitter) -> OfflineGuard {
         let _ = task.await;
     }
 
-    OfflineGuard { _gate: gate }
+    OfflineGuard {
+        _gate: gate,
+        _request: request,
+    }
 }
 
 /// Go offline, then forget every net, its symbols and frames not yet shown.
@@ -279,11 +326,12 @@ fn transmit(channel: &mut Channel, frame: CanFrame) -> Result<CanFrame, String> 
 /// Send one frame on the connected net it names.
 pub async fn send_once(state: &AppState, frame: FramePayload) -> Result<(), String> {
     let _gate = enter_gate(state)?;
-    let channel = channel_for(state, &frame)?;
+    let (_, channel) = channel_for(state, &frame)?;
 
     // Sending is non-blocking (queues into the driver), so no offloading needed.
     let sent = {
         let mut channel = channel.write();
+        refuse_when_going_offline(state)?;
         if channel.connection().is_none() {
             return Err(NOT_CONNECTED.to_string());
         }
@@ -308,8 +356,8 @@ pub async fn start_job(
     if interval_ms == 0 {
         return Err("Cycle time must be at least 1 ms".to_string());
     }
-    let channel = channel_for(state, &frame)?;
-    let channel_id = channel.read().id.clone();
+    let (channel_id, channel) = channel_for(state, &frame)?;
+    let channel_id = channel_id.to_string();
     let guard = net_guard(state, &channel_id);
     let _net = guard.lock().await;
     let connection = channel.read().connection().ok_or(NOT_CONNECTED)?;
@@ -318,6 +366,11 @@ pub async fn start_job(
     let (cancel, cancelled) = watch::channel(false);
     let frame = Arc::new(RwLock::new(CanFrame::from(frame)));
     let count = Arc::new(AtomicU64::new(0));
+
+    // Going offline sets its request before it takes this lock to stop the
+    // jobs, so a job is either refused here or already listed to be stopped.
+    let mut jobs = state.periodic_jobs.write();
+    refuse_when_going_offline(state)?;
     let task = tokio::spawn(cyclic_loop(
         channel,
         connection,
@@ -327,7 +380,7 @@ pub async fn start_job(
         cancelled,
         state.frame_batcher.clone(),
     ));
-    state.periodic_jobs.write().insert(
+    jobs.insert(
         job_id.clone(),
         PeriodicJob {
             channel_id,
@@ -731,6 +784,135 @@ mod tests {
         drop(guard);
         assert_eq!(channel_state(&state, "a"), ChannelState::Disconnected);
         assert!(state.channel_tasks.lock().is_empty());
+    }
+
+    /// Going offline while net B is still opening: its connect holds the gate,
+    /// its net guard and its channel for as long as the driver takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn go_offline_stops_jobs_before_a_slow_connect_ends() {
+        let state = AppState::default();
+        let (emit, events) = recording_emitter();
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+        let job = start_job(&state, &emit, frame(Some("a")), 1).await.unwrap();
+        wait_until("job sends", || tx_count(&state, "a") > 1).await;
+
+        let b_guard = net_guard(&state, "b");
+        let b_guard = b_guard.lock().await;
+        let b_channel = state.channel_manager.write().get_or_create_channel("b");
+        let b_channel = b_channel.write();
+        let connecting = {
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { connect(&state, emit, "b", "vcan1", 500_000).await })
+        };
+        wait_until("connect under way", || state.gate.try_write().is_err()).await;
+
+        // This start is past the gate already, but not yet running.
+        let a_guard = net_guard(&state, "a");
+        let a_guard = a_guard.lock().await;
+        let starting = {
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { start_job(&state, &emit, frame(Some("a")), 1).await })
+        };
+        sleep_ms(50).await;
+
+        let going_offline = {
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { drop(go_offline(&state, &emit).await) })
+        };
+        wait_until("job reported", || !ended_jobs(&events).is_empty()).await;
+        assert_eq!(ended_jobs(&events), vec![job]);
+        let sent = tx_count(&state, "a");
+
+        drop(a_guard);
+        let refused = "bootCAN is going offline";
+        assert_eq!(starting.await.unwrap().unwrap_err(), refused);
+        let late = start_job(&state, &emit, frame(Some("a")), 1).await;
+        assert_eq!(late.unwrap_err(), refused);
+        sleep_ms(50).await;
+        assert_eq!(tx_count(&state, "a"), sent);
+        assert!(state.periodic_jobs.read().is_empty());
+        assert!(!connecting.is_finished());
+        assert!(!going_offline.is_finished());
+
+        drop(b_channel);
+        drop(b_guard);
+        connecting.await.unwrap().unwrap();
+        going_offline.await.unwrap();
+        assert_eq!(channel_state(&state, "a"), ChannelState::Disconnected);
+        assert_eq!(channel_state(&state, "b"), ChannelState::Disconnected);
+        assert_eq!(tx_count(&state, "a"), sent);
+
+        // Going offline is over, so everything can start again.
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+        start_job(&state, &emit, frame(Some("a")), 10)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disconnect_does_not_wait_for_another_net() {
+        let state = AppState::default();
+        let (emit, events) = recording_emitter();
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+        let job = start_job(&state, &emit, frame(Some("a")), 1).await.unwrap();
+
+        let b_guard = net_guard(&state, "b");
+        let b_guard = b_guard.lock().await;
+        let b_channel = state.channel_manager.write().get_or_create_channel("b");
+        let b_channel = b_channel.write();
+        let connecting = {
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { connect(&state, emit, "b", "vcan1", 500_000).await })
+        };
+        wait_until("connect under way", || state.gate.try_write().is_err()).await;
+
+        tokio::time::timeout(Duration::from_secs(5), disconnect(&state, &emit, "a"))
+            .await
+            .expect("net a must not wait for net b")
+            .unwrap();
+        assert_eq!(ended_jobs(&events), vec![job]);
+        assert_eq!(channel_state(&state, "a"), ChannelState::Disconnected);
+        assert!(!connecting.is_finished());
+
+        drop(b_channel);
+        drop(b_guard);
+        connecting.await.unwrap().unwrap();
+    }
+
+    /// A send can wait for its net's channel while something else uses it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_send_is_dropped_when_going_offline() {
+        let state = AppState::default();
+        let (emit, _) = recording_emitter();
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+        let channel = channel(&state, "a");
+        let held = channel.write();
+        let sending = {
+            let state = state.clone();
+            tokio::spawn(async move { send_once(&state, frame(Some("a"))).await })
+        };
+        wait_until("send under way", || state.gate.try_write().is_err()).await;
+        let going_offline = {
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { drop(go_offline(&state, &emit).await) })
+        };
+        sleep_ms(50).await;
+        drop(held);
+
+        assert_eq!(
+            sending.await.unwrap().unwrap_err(),
+            "bootCAN is going offline"
+        );
+        going_offline.await.unwrap();
+        assert_eq!(channel.read().stats.tx_count, 0);
     }
 
     #[tokio::test]

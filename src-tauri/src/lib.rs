@@ -12,7 +12,7 @@ use core::trace_logger::TraceLogger;
 use core::trace_player::TracePlayer;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex as TokioMutex, RwLock as TokioRwLock};
 use tokio::task::JoinHandle;
@@ -48,6 +48,8 @@ pub struct AppState {
     pub frame_batcher: FrameBatcher,
     /// Held for writing while offline is enforced; see `core::session`
     pub gate: Arc<TokioRwLock<()>>,
+    /// Calls going offline or holding offline; nothing starts unless it is 0
+    pub offline_requests: Arc<AtomicUsize>,
     /// One lock per net for connecting, closing and starting jobs; see `core::session`
     pub net_guards: Arc<Mutex<HashMap<String, Arc<TokioMutex<()>>>>>,
     /// Receive and statistics loops of each connected net
@@ -67,6 +69,7 @@ impl Default for AppState {
             dbc_databases: Arc::new(RwLock::new(HashMap::new())),
             frame_batcher: FrameBatcher::new(),
             gate: Arc::new(TokioRwLock::new(())),
+            offline_requests: Arc::new(AtomicUsize::new(0)),
             net_guards: Arc::new(Mutex::new(HashMap::new())),
             channel_tasks: Arc::new(Mutex::new(HashMap::new())),
             playback_task: Arc::new(Mutex::new(None)),

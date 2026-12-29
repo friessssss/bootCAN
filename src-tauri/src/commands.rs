@@ -198,9 +198,10 @@ pub async fn clear_messages(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 fn channel_time_bases(state: &AppState) -> std::collections::HashMap<String, f64> {
-    let manager = state.channel_manager.read();
+    // Don't keep the net list locked: a net that is connecting stays locked.
+    let channels = state.channel_manager.read().channels();
     let mut bases = std::collections::HashMap::new();
-    for channel in manager.channels() {
+    for channel in channels {
         let ch = channel.read();
         if ch.state == ChannelState::Connected {
             bases.insert(ch.id.clone(), ch.get_timestamp());
@@ -211,8 +212,8 @@ fn channel_time_bases(state: &AppState) -> std::collections::HashMap<String, f64
 
 fn attach_trace_recorder(state: &AppState) {
     let recorder = state.trace_recorder.clone();
-    let manager = state.channel_manager.read();
-    for channel in manager.channels() {
+    let channels = state.channel_manager.read().channels();
+    for channel in channels {
         channel.write().attach_recorder(recorder.clone());
     }
 }
@@ -838,4 +839,33 @@ pub async fn load_project(file_path: String) -> Result<ProjectFile, String> {
 pub async fn reset_session(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
     session::reset(&state, &emitter(app)).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A net that is still connecting keeps its channel locked. Waiting for it
+    /// with the net list locked would hold up every other net.
+    #[test]
+    fn starting_a_trace_does_not_lock_the_net_list_while_a_net_connects() {
+        type Helper = fn(&AppState);
+        let helpers: [Helper; 2] = [attach_trace_recorder, |state| {
+            channel_time_bases(state);
+        }];
+        for helper in helpers {
+            let state = AppState::default();
+            let channel = state.channel_manager.write().get_or_create_channel("b");
+            let connecting = channel.write();
+            let waiting = {
+                let state = state.clone();
+                std::thread::spawn(move || helper(&state))
+            };
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let free = state.channel_manager.try_write().is_some();
+            drop(connecting);
+            waiting.join().unwrap();
+            assert!(free);
+        }
+    }
 }
