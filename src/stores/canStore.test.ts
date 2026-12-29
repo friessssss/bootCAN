@@ -654,3 +654,105 @@ test("an open that made an older one stop goes on if the next one can't be read"
   store().setNotice(null);
   await finishB(backend, opens);
 });
+
+test("an older open that can't go offline says nothing once a newer one took over", async () => {
+  const backend = openByHand();
+  const opens = [store().loadProject("/a")];
+  await backend.reply("load_project /a", projectA);
+  opens.push(store().loadProject("/b"));
+  await backend.reply("load_project /b", projectB);
+  await backend.reply("reset_session", new Error("busy"));
+  expect(store().notice).toBeNull();
+  await finishB(backend, opens);
+});
+
+// --- Attaching a symbol file while a project opens ---
+
+test.each([
+  ["load_dbc", "loads", undefined],
+  ["load_dbc", "fails", new Error("line 3")],
+  ["get_message_names", "loads", undefined],
+  ["get_message_names", "fails", new Error("line 3")],
+])("a project waits for an attach in %s that %s, then replaces it", async (step, _, reply) => {
+  useCanStore.setState({ nets: [net("n1", "disconnected")] });
+  const backend = openByHand();
+  const attaching = store().attachSymbolFile("n1", "/old.sym");
+  await settle();
+  if (step === "get_message_names") await backend.reply("load_dbc /old.sym");
+  const opens = [store().loadProject("/b")];
+  await backend.reply("load_project /b", projectB);
+
+  // Resetting now would let the backend add the old symbols to B afterwards.
+  const waitingFor = step === "load_dbc" ? "load_dbc /old.sym" : "get_message_names n1";
+  expect(backend.waiting()).toEqual([waitingFor]);
+  await backend.reply(waitingFor, reply ?? {});
+  if (step === "load_dbc" && !reply) {
+    await backend.reply("get_message_names n1", { "1": "Old" });
+  }
+  await attaching;
+  expect(store().notice).toBeNull();
+  await finishB(backend, opens);
+});
+
+test("an attach asked for while a project replaces the session does nothing", async () => {
+  useCanStore.setState({ nets: [net("n1", "disconnected")] });
+  const backend = openByHand();
+  const opens = [store().loadProject("/b")];
+  await backend.reply("load_project /b", projectB);
+  const attaching = store().attachSymbolFile("n1", "/old.sym");
+  await settle();
+  expect(backend.waiting()).toEqual(["reset_session"]);
+  await finishB(backend, opens);
+  await attaching;
+  expect(backend.waiting()).toEqual([]);
+  expect(store().notice).toBeNull();
+});
+
+test("an attach goes on if the project that made it wait can't replace the session", async () => {
+  useCanStore.setState({ nets: [net("n1", "disconnected")] });
+  const backend = openByHand();
+  const opening = store().loadProject("/b");
+  await backend.reply("load_project /b", projectB);
+  const attaching = store().attachSymbolFile("n1", "/old.sym");
+  await backend.reply("reset_session", new Error("busy"));
+  await opening;
+  await backend.reply("load_dbc /old.sym");
+  await backend.reply("get_message_names n1", { "1": "Old" });
+  await attaching;
+  expect(store().nets[0].symbolFilePath).toBe("/old.sym");
+  expect(store().notice?.text).toBe("Couldn't open the project: busy");
+});
+
+test("an attach to a new project's net waits for that project's own symbols", async () => {
+  const backend = openByHand();
+  const opens = [store().loadProject("/b")];
+  await backend.reply("load_project /b", projectB);
+  await backend.reply("reset_session");
+  const attaching = store().attachSymbolFile("n1", "/mine.sym");
+  await settle();
+  expect(backend.waiting()).toEqual(["load_dbc /b1.sym"]);
+  await backend.reply("load_dbc /b1.sym");
+  await backend.reply("get_message_names n1", { "2": "FromB" });
+  await Promise.all(opens);
+  await backend.reply("load_dbc /mine.sym");
+  await backend.reply("get_message_names n1", { "3": "Mine" });
+  await attaching;
+  expect(store().nets[0].symbolFilePath).toBe("/mine.sym");
+  expect(store().messageNames.get("n1")).toEqual(new Map([[3, "Mine"]]));
+});
+
+test("a failed attach keeps the notice of a newer project that can't be read", async () => {
+  useCanStore.setState({ nets: [net("n1", "disconnected")] });
+  const backend = openByHand();
+  const attaching = store().attachSymbolFile("n1", "/old.sym");
+  await settle();
+  const opens = [store().loadProject("/b")];
+  await backend.reply("load_project /b", projectB);
+  opens.push(store().loadProject("/c"));
+  await backend.reply("load_project /c", new Error(TOO_NEW));
+  await backend.reply("load_dbc /old.sym", new Error("line 3"));
+  await attaching;
+  expect(store().notice?.text).toBe(TOO_NEW);
+  store().setNotice(null);
+  await finishB(backend, opens);
+});

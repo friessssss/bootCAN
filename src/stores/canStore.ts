@@ -194,8 +194,22 @@ const endedJobIds = new Set<string>();
 let latestOpen = 0;
 /** Number of the open that may replace the session; older ones stop. */
 let currentOpen = 0;
-/** Resolves when every open that has touched the session so far has stopped. */
+/** Number of the open whose project is shown. */
+let shownOpen = 0;
+/** Resolves when every earlier turn is over; see `takeSessionTurn`. */
 let sessionFree: Promise<void> = Promise.resolve();
+
+/**
+ * Queue for changing the session's nets and symbols, one at a time. Without
+ * it, a symbol file still loading could reach the backend after a newer
+ * project's reset. Wait for `ready`, and always call `release` at the end.
+ */
+function takeSessionTurn(): { ready: Promise<void>; release: () => void } {
+  const ready = sessionFree;
+  let release!: () => void;
+  sessionFree = new Promise((resolve) => (release = resolve));
+  return { ready, release };
+}
 
 export const TRACE_WINDOW = 20_000;
 
@@ -878,17 +892,33 @@ export const useCanStore = create<CanState>((set, get) => ({
   },
 
   attachSymbolFile: async (netId, filePath) => {
-    const net = get().nets.find((n) => n.id === netId);
-    if (!net) return;
+    const shown = shownOpen;
+    const current = currentOpen;
+    const turn = takeSessionTurn();
     try {
-      await get().loadSymbolFile(netId, filePath);
-    } catch (error) {
-      get().setNotice(symbolNotice([symbolFileFailure(net, filePath, error)]));
-      return;
-    }
-    const failures = get().notice?.symbolFailures;
-    if (failures?.some((f) => f.netId === netId)) {
-      get().setNotice(symbolNotice(failures.filter((f) => f.netId !== netId)));
+      await turn.ready;
+      // The net may be gone by now. A new project can use the same id.
+      const net = get().nets.find((n) => n.id === netId);
+      if (!net || shown !== shownOpen) return;
+
+      let failure: SymbolFailure | null = null;
+      try {
+        await get().loadSymbolFile(netId, filePath);
+      } catch (error) {
+        failure = symbolFileFailure(net, filePath, error);
+      }
+      // A newer project is waiting to replace this session.
+      if (current !== currentOpen) return;
+      if (failure) {
+        get().setNotice(symbolNotice([failure]));
+        return;
+      }
+      const failures = get().notice?.symbolFailures;
+      if (failures?.some((f) => f.netId === netId)) {
+        get().setNotice(symbolNotice(failures.filter((f) => f.netId !== netId)));
+      }
+    } finally {
+      turn.release();
     }
   },
 
@@ -1087,16 +1117,16 @@ export const useCanStore = create<CanState>((set, get) => ({
       return;
     }
 
-    // From here an older open stops. Wait until it has: its last command could
-    // otherwise reach the backend after this project's, and add its symbols.
+    // From here an older open stops. Wait for it, and for a symbol file being
+    // attached: their last command could otherwise reach the backend after the
+    // reset, and add its symbols to this project.
     currentOpen = opening;
-    const olderStopped = sessionFree;
-    let release!: () => void;
-    sessionFree = new Promise((resolve) => (release = resolve));
+    const turn = takeSessionTurn();
     try {
-      await olderStopped;
+      await turn.ready;
       if (opening !== currentOpen) return;
       await invoke("reset_session");
+      shownOpen = opening;
       set({
         nets,
         filters,
@@ -1129,9 +1159,11 @@ export const useCanStore = create<CanState>((set, get) => ({
       if (opening !== currentOpen) return;
       if (failures.length > 0) get().setNotice(symbolNotice(failures));
     } catch (error) {
-      get().setNotice({ kind: "error", text: failure + errorText(error) });
+      if (opening === currentOpen) {
+        get().setNotice({ kind: "error", text: failure + errorText(error) });
+      }
     } finally {
-      release();
+      turn.release();
     }
   },
 

@@ -151,10 +151,15 @@ pub async fn connect(
     };
     // Driver initialization can block for tens of milliseconds.
     let connection = {
-        let channel = channel.clone();
-        tokio::task::spawn_blocking(move || channel.write().connect(config))
-            .await
-            .map_err(|e| e.to_string())??
+        let (state, channel) = (state.clone(), channel.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut channel = channel.write();
+            // This may have waited for the net guard, the clean-up or the lock.
+            refuse_when_going_offline(&state)?;
+            channel.connect(config)
+        })
+        .await
+        .map_err(|e| e.to_string())??
     };
 
     // Attach before the receive pump so a trace already running keeps this net.
@@ -663,6 +668,14 @@ mod tests {
         }
     }
 
+    /// Waits until something started after `users` were counted uses `shared`.
+    /// Connecting and starting a job take a clone of the net guard, and a send
+    /// takes one of the channel, only once they hold the gate. Trying the gate
+    /// itself would briefly lock it and could refuse the very call waited for.
+    async fn wait_for_new_user<T>(what: &str, shared: &Arc<T>, users: usize) {
+        wait_until(what, || Arc::strong_count(shared) > users).await;
+    }
+
     /// Stands in for hardware that can be unplugged.
     #[derive(Clone, Default)]
     struct FakeDevice {
@@ -766,18 +779,72 @@ mod tests {
             .unwrap();
     }
 
+    /// The held gate stands in for a connect that has just opened the driver.
     #[tokio::test]
     async fn go_offline_waits_for_a_connect_in_progress() {
         let state = AppState::default();
         let (emit, _) = recording_emitter();
-        // Polled in order on one thread, so the connect is under way first.
-        let (connected, guard) = tokio::join!(
-            connect(&state, emit.clone(), "a", "vcan0", 500_000),
-            go_offline(&state, &emit)
-        );
-        connected.unwrap();
-        drop(guard);
+        let connecting = enter_gate(&state).unwrap();
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+
+        let going_offline = {
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { drop(go_offline(&state, &emit).await) })
+        };
+        sleep_ms(50).await;
+        assert!(!going_offline.is_finished());
+        assert_eq!(channel_state(&state, "a"), ChannelState::Connected);
+
+        drop(connecting);
+        going_offline.await.unwrap();
         assert_eq!(channel_state(&state, "a"), ChannelState::Disconnected);
+        assert!(state.channel_tasks.lock().is_empty());
+    }
+
+    /// A connect that waits while its net is closing must not open the driver
+    /// once going offline was requested.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_queued_behind_a_disconnect_is_refused_when_going_offline() {
+        let state = AppState::default();
+        let (emit, _) = recording_emitter();
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+        let channel = channel(&state, "a");
+        let connection = channel.read().last_connection();
+        let net = net_guard(&state, "a");
+        // Keeps the disconnect waiting for the channel, with the net guard held.
+        let held = channel.write();
+        let disconnecting = {
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { disconnect(&state, &emit, "a").await })
+        };
+        wait_until("disconnect under way", || net.try_lock().is_err()).await;
+        let users = Arc::strong_count(&net);
+        let connecting = {
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { connect(&state, emit, "a", "vcan0", 500_000).await })
+        };
+        wait_for_new_user("connect queued", &net, users).await;
+        let going_offline = {
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { drop(go_offline(&state, &emit).await) })
+        };
+        wait_until("offline requested", || {
+            state.offline_requests.load(Ordering::SeqCst) > 0
+        })
+        .await;
+        drop(held);
+
+        disconnecting.await.unwrap().unwrap();
+        assert_eq!(
+            connecting.await.unwrap().unwrap_err(),
+            "bootCAN is going offline"
+        );
+        going_offline.await.unwrap();
+        assert_eq!(channel.read().last_connection(), connection);
         assert!(state.channel_tasks.lock().is_empty());
     }
 
@@ -793,24 +860,26 @@ mod tests {
         let job = start_job(&state, frame(Some("a")), 1).await.unwrap();
         wait_until("job sends", || tx_count(&state, "a") > 1).await;
 
-        let b_guard = net_guard(&state, "b");
-        let b_guard = b_guard.lock().await;
+        let b_net = net_guard(&state, "b");
+        let b_guard = b_net.lock().await;
+        let b_users = Arc::strong_count(&b_net);
         let b_channel = state.channel_manager.write().get_or_create_channel("b");
         let b_channel = b_channel.write();
         let connecting = {
             let (state, emit) = (state.clone(), emit.clone());
             tokio::spawn(async move { connect(&state, emit, "b", "vcan1", 500_000).await })
         };
-        wait_until("connect under way", || state.gate.try_write().is_err()).await;
+        wait_for_new_user("connect under way", &b_net, b_users).await;
 
         // This start is past the gate already, but not yet running.
-        let a_guard = net_guard(&state, "a");
-        let a_guard = a_guard.lock().await;
+        let a_net = net_guard(&state, "a");
+        let a_guard = a_net.lock().await;
+        let a_users = Arc::strong_count(&a_net);
         let starting = {
             let state = state.clone();
             tokio::spawn(async move { start_job(&state, frame(Some("a")), 1).await })
         };
-        sleep_ms(50).await;
+        wait_for_new_user("start under way", &a_net, a_users).await;
 
         let going_offline = {
             let (state, emit) = (state.clone(), emit.clone());
@@ -833,10 +902,12 @@ mod tests {
 
         drop(b_channel);
         drop(b_guard);
-        connecting.await.unwrap().unwrap();
+        // The connect had not reached the driver yet, so it never opens it.
+        assert_eq!(connecting.await.unwrap().unwrap_err(), refused);
         going_offline.await.unwrap();
         assert_eq!(channel_state(&state, "a"), ChannelState::Disconnected);
         assert_eq!(channel_state(&state, "b"), ChannelState::Disconnected);
+        assert_eq!(channel(&state, "b").read().last_connection(), 0);
         assert_eq!(tx_count(&state, "a"), sent);
 
         // Going offline is over, so everything can start again.
@@ -855,15 +926,16 @@ mod tests {
             .unwrap();
         let job = start_job(&state, frame(Some("a")), 1).await.unwrap();
 
-        let b_guard = net_guard(&state, "b");
-        let b_guard = b_guard.lock().await;
+        let b_net = net_guard(&state, "b");
+        let b_guard = b_net.lock().await;
+        let b_users = Arc::strong_count(&b_net);
         let b_channel = state.channel_manager.write().get_or_create_channel("b");
         let b_channel = b_channel.write();
         let connecting = {
             let (state, emit) = (state.clone(), emit.clone());
             tokio::spawn(async move { connect(&state, emit, "b", "vcan1", 500_000).await })
         };
-        wait_until("connect under way", || state.gate.try_write().is_err()).await;
+        wait_for_new_user("connect under way", &b_net, b_users).await;
 
         tokio::time::timeout(Duration::from_secs(5), disconnect(&state, &emit, "a"))
             .await
@@ -888,11 +960,12 @@ mod tests {
             .unwrap();
         let channel = channel(&state, "a");
         let held = channel.write();
+        let users = Arc::strong_count(&channel);
         let sending = {
             let state = state.clone();
             tokio::spawn(async move { send_once(&state, frame(Some("a"))).await })
         };
-        wait_until("send under way", || state.gate.try_write().is_err()).await;
+        wait_for_new_user("send under way", &channel, users).await;
         let going_offline = {
             let (state, emit) = (state.clone(), emit.clone());
             tokio::spawn(async move { drop(go_offline(&state, &emit).await) })
