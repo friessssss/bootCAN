@@ -1,15 +1,19 @@
 import { useEffect } from "react";
-import { spaceMaySend } from "../keyboard";
+import { followInput, spaceAction } from "../keyboard";
 import { useCanStore } from "../stores/canStore";
 import { ReceiveList } from "./ReceiveList";
 import { TraceList } from "./TraceList";
 import { TransmitTable } from "./TransmitTable";
 import { Splitter } from "./Splitter";
 
+/** From the start: a press can come before this window is shown. */
+const input = followInput(window);
+
 /**
  * PCX7-style combined window: receive list (or trace) on top, full-width
  * transmit table below, separated by a draggable splitter.
- * Spacebar sends the selected transmit row once, unless a control has the focus.
+ * Spacebar sends the selected transmit row once, unless a control has the
+ * focus or was used last.
  */
 export function MonitorWindow() {
   const viewMode = useCanStore((s) => s.viewMode);
@@ -18,12 +22,13 @@ export function MonitorWindow() {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.code !== "Space") return;
-      if (!spaceMaySend(document.activeElement as HTMLElement | null)) return;
+      const focused = document.activeElement as HTMLElement | null;
+      const action = spaceAction(e, focused, input.lastUsed());
+      if (action === "none") return;
       if (document.querySelector('[role="dialog"], .fixed.inset-0')) return;
       if (selectedTransmitRowId) {
         e.preventDefault();
-        sendTransmitRowOnce(selectedTransmitRowId);
+        if (action === "send") sendTransmitRowOnce(selectedTransmitRowId);
       }
     };
     window.addEventListener("keydown", handler);

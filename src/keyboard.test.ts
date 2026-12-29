@@ -1,5 +1,12 @@
 import { expect, test } from "vitest";
-import { isReloadKey, isTextField, spaceMaySend, type FocusedElement } from "./keyboard";
+import {
+  followInput,
+  isReloadKey,
+  isTextField,
+  spaceAction,
+  spaceMaySend,
+  type FocusedElement,
+} from "./keyboard";
 
 /** An element inside `parentElement`, or inside the page. */
 function element(
@@ -44,6 +51,113 @@ test.each<[string, FocusedElement]>([
   ["a button in the transmit list, such as Delete", element("BUTTON", {}, transmitList)],
 ])("Space on %s never sends", (_, focused) => {
   expect(spaceMaySend(focused)).toBe(false);
+});
+
+/**
+ * A page whose events are given by hand. `space` presses Space while `focused`
+ * has the focus, which is the body unless a test says otherwise.
+ */
+function page() {
+  const handlers = new Map<string, (e: object) => void>();
+  const input = followInput({
+    addEventListener: (name: string, handler: (e: object) => void) => handlers.set(name, handler),
+  } as unknown as Window);
+  const send = (name: string, event: object = {}) => handlers.get(name)!(event);
+  return {
+    press: (target: unknown) => send("pointerdown", { target }),
+    focus: (target: unknown) => send("focusin", { target }),
+    key: (key: string) => send("keydown", { key }),
+    leave: () => send("blur"),
+    space: (focused = body, repeat = false) => {
+      send("keydown", { key: " ", code: "Space", repeat });
+      return spaceAction({ code: "Space", repeat }, focused, input.lastUsed());
+    },
+  };
+}
+const body = element("BODY", {}, null);
+const listRow = element("TR", {}, transmitList);
+const button = element("BUTTON");
+
+test("a new page and a pressed row let Space send", () => {
+  const { press, focus, space } = page();
+  expect(space()).toBe("send");
+  press(listRow);
+  expect(space()).toBe("send");
+  focus(transmitList);
+  expect(space(transmitList)).toBe("send");
+});
+
+// On a Mac a click doesn't focus the button, so the focus says nothing about it.
+test.each<[string, FocusedElement]>([
+  ["a button", button],
+  ["the icon in a button", element("path", {}, element("svg", {}, button))],
+  ["a list to choose from", element("SELECT")],
+  ["another list", element("TD", {}, element("DIV", { tabindex: "0" }))],
+  ["a button in the transmit list", element("BUTTON", {}, listRow)],
+])("after a press on %s Space never sends, until a row is pressed", (_, control) => {
+  const { press, space } = page();
+  press(listRow);
+  press(control);
+  expect(space()).toBe("none");
+  // Even if the list kept the focus
+  expect(space(transmitList)).toBe("none");
+  press(listRow);
+  expect(space()).toBe("send");
+});
+
+test("a pressed control counts after it is gone", () => {
+  const { press, space } = page();
+  const closing = { ...button, parentElement: element("DIV", { role: "dialog" }) };
+  press(closing);
+  Object.assign(closing, { parentElement: null, tagName: "DIV" });
+  expect(space()).toBe("none");
+  // A press beside every control says nothing new.
+  press(element("DIV"));
+  press({});
+  expect(space()).toBe("none");
+});
+
+test("moving the focus into the list with the keyboard lets Space send again", () => {
+  const { press, focus, key, space } = page();
+  press(button);
+  key("Tab");
+  focus(transmitList);
+  expect(space(transmitList)).toBe("send");
+});
+
+test("a focus the user didn't move into the list changes nothing", () => {
+  const { press, focus, key, leave, space } = page();
+  // The press on Delete focuses the list around it.
+  press(element("BUTTON", {}, listRow));
+  focus(transmitList);
+  expect(space(transmitList)).toBe("none");
+  // The window comes back, and the list gets back the focus it kept.
+  press(button);
+  key("Meta");
+  leave();
+  focus(transmitList);
+  expect(space(transmitList)).toBe("none");
+});
+
+test("a control that had the focus counts after it is gone", () => {
+  const { press, focus, key, space } = page();
+  press(listRow);
+  key("Tab");
+  focus(button);
+  expect(space()).toBe("none");
+});
+
+test("holding Space down sends once, and doesn't scroll the list", () => {
+  const { press, space } = page();
+  press(listRow);
+  expect(space(transmitList)).toBe("send");
+  expect(space(transmitList, true)).toBe("ignore");
+  press(button);
+  expect(space(body, true)).toBe("none");
+});
+
+test("only Space sends", () => {
+  expect(spaceAction({ code: "Enter", repeat: false }, null, null)).toBe("none");
 });
 
 test("reload keys", () => {

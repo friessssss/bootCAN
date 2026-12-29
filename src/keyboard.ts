@@ -43,17 +43,78 @@ function isControl(element: FocusedElement): boolean {
   return tabIndex !== null && Number(tabIndex) >= 0;
 }
 
+/** What an element means for Space. Null for a plain part of the page. */
+export type SpaceTarget = "transmitList" | "control" | null;
+
+/** A button in the transmit list is a control: it has a use of its own. */
+function spaceTarget(element: FocusedElement | null): SpaceTarget {
+  for (let e = element; e; e = e.parentElement) {
+    if (e.getAttribute(TRANSMIT_LIST_ATTRIBUTE) !== null) return "transmitList";
+    if (isControl(e)) return "control";
+  }
+  return null;
+}
+
 /**
  * Whether Space may send the selected transmit row while `focused` has the
  * focus. A key meant for a button or another control must never put a message
- * on the bus.
+ * on the bus. `lastUsed` is needed because a click on a Mac doesn't focus the
+ * button, and because a control can be gone by the time Space is pressed.
  */
-export function spaceMaySend(focused: FocusedElement | null): boolean {
-  for (let element = focused; element; element = element.parentElement) {
-    if (element.getAttribute(TRANSMIT_LIST_ATTRIBUTE) !== null) return true;
-    if (isControl(element)) return false;
-  }
-  return true;
+export function spaceMaySend(
+  focused: FocusedElement | null,
+  lastUsed: SpaceTarget = null
+): boolean {
+  return spaceTarget(focused) !== "control" && lastUsed !== "control";
+}
+
+/**
+ * What to do with a key: send the selected row, ignore it because Space is
+ * being held down and has sent already, or leave it to the page.
+ */
+export function spaceAction(
+  key: Pick<KeyboardEvent, "code" | "repeat">,
+  focused: FocusedElement | null,
+  lastUsed: SpaceTarget
+): "send" | "ignore" | "none" {
+  if (key.code !== "Space" || !spaceMaySend(focused, lastUsed)) return "none";
+  return key.repeat ? "ignore" : "send";
+}
+
+/**
+ * Follows where the user last pressed or moved the focus: the transmit list or
+ * a control. Decided at once, so it still counts when the element is gone.
+ */
+export function followInput(page: Pick<Window, "addEventListener">): {
+  lastUsed: () => SpaceTarget;
+} {
+  let lastUsed: SpaceTarget = null;
+  // The list also gets the focus from a press on a button in it, and again when
+  // the window comes back. Only a move with the keyboard says something new.
+  let movedByKey = true;
+  const targetOf = ({ target }: Event) =>
+    target && "getAttribute" in target ? spaceTarget(target as HTMLElement) : null;
+
+  page.addEventListener(
+    "pointerdown",
+    (e) => {
+      movedByKey = false;
+      lastUsed = targetOf(e) ?? lastUsed;
+    },
+    true
+  );
+  page.addEventListener(
+    "focusin",
+    (e) => {
+      const target = targetOf(e);
+      if (target === "control" || movedByKey) lastUsed = target ?? lastUsed;
+    },
+    true
+  );
+  page.addEventListener("keydown", () => (movedByKey = true), true);
+  // Not capturing, or it would also hear every element that loses the focus.
+  page.addEventListener("blur", () => (movedByKey = false));
+  return { lastUsed: () => lastUsed };
 }
 
 /** The keys that reload the page in a browser: F5 and Ctrl or Command with R. */
