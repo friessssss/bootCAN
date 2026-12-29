@@ -1,7 +1,9 @@
 //! The steps of the driver install that need Windows.
 
 use super::super::{evaluate, probe, SetupStatus};
-use super::{read_exit, signature_refusal, InstallOutcome, System, INSTALLER_ARGUMENTS};
+use super::{
+    read_exit, signature_refusal, usual_path, InstallOutcome, System, INSTALLER_ARGUMENTS,
+};
 use crate::AppState;
 use std::fs::File;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -20,6 +22,7 @@ use windows::Win32::Security::WinTrust::{
     WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
     WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
 };
+use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
@@ -41,6 +44,10 @@ impl System for ThisPc {
         evaluate(&probe(&self.state, &self.config_dir))
     }
 
+    fn real_path(&self, installer: &File, _path: &Path) -> Result<PathBuf, String> {
+        real_path(installer)
+    }
+
     fn signer(&self, installer: &File, path: &Path) -> Result<String, String> {
         verified_signer(installer, path)
     }
@@ -54,6 +61,35 @@ impl System for ThisPc {
             .unwrap_or_default();
         run_elevated(installer, INSTALLER_ARGUMENTS, window)
     }
+}
+
+/// The path of the open file with every link followed, in the usual form
+/// ("C:\...") because starting a program doesn't accept every other one.
+pub fn real_path(file: &File) -> Result<PathBuf, String> {
+    let handle = HANDLE(file.as_raw_handle());
+    // Without the NUL if it fits, and with it if it doesn't.
+    let mut path = vec![0u16; 1024];
+    // SAFETY: the handle is open and `path` is valid for its length.
+    let mut length = unsafe { GetFinalPathNameByHandleW(handle, &mut path, VOLUME_NAME_DOS) };
+    if length as usize > path.len() {
+        path.resize(length as usize, 0);
+        // SAFETY: as above.
+        length = unsafe { GetFinalPathNameByHandleW(handle, &mut path, VOLUME_NAME_DOS) };
+    }
+    if length == 0 || length as usize >= path.len() {
+        return Err(format!(
+            "Could not find the downloaded installer: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let path = String::from_utf16(&path[..length as usize])
+        .map_err(|_| "The path of the downloaded installer can't be used.".to_string())?;
+    usual_path(&path).map(PathBuf::from).ok_or_else(|| {
+        format!(
+            "The path of the downloaded installer can't be used: {}",
+            path
+        )
+    })
 }
 
 /// The organization that signed the open file `file`. An error means that

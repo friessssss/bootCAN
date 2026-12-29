@@ -15,7 +15,7 @@ use reqwest::Url;
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,6 +34,7 @@ const PEAK_SIGNERS: [&str; 1] = ["PEAK - System Technik GmbH"];
 #[cfg(target_os = "windows")]
 const DOWNLOAD_URL: &str = "https://www.peak-system.com/quick/DrvSetup";
 const DOWNLOAD_HOST: &str = "www.peak-system.com";
+const ARCHIVE_NAME: &str = "driver.zip";
 const INSTALLER_NAME: &str = "PeakOemDrv.exe";
 /// The whole download was about 182 MB in December 2026.
 const MAX_DOWNLOAD_SIZE: u64 = 400 * 1000 * 1000;
@@ -94,6 +95,9 @@ impl From<InstallPhase> for InstallProgress {
 /// The steps that need Windows. All of them block.
 pub trait System: Send + Sync + 'static {
     fn status(&self) -> SetupStatus;
+    /// Where the open file `installer` really is, without any link on the way.
+    /// It was opened as `path`.
+    fn real_path(&self, installer: &File, path: &Path) -> Result<PathBuf, String>;
     /// The organization that signed the open file `installer`, which is at
     /// `path`. An error means that Windows doesn't trust the signature, or
     /// couldn't check it.
@@ -298,7 +302,7 @@ async fn download_and_run(
     cancelled: watch::Receiver<bool>,
     folder: &Path,
 ) -> Result<Attempt, String> {
-    let archive = folder.join("driver.zip");
+    let archive = folder.join(ARCHIVE_NAME);
     let on_download = |received, total| {
         progress(InstallProgress {
             phase: InstallPhase::Downloading,
@@ -322,14 +326,18 @@ async fn download_and_run(
 
     progress(InstallPhase::Verifying.into());
     let installer = folder.join(INSTALLER_NAME);
-    let (held, signer) = {
-        let (system, installer) = (system.clone(), installer.clone());
+    let (held, installer, signer) = {
+        let system = system.clone();
         blocking(move || {
             extract_installer(&archive, &installer, MAX_INSTALLER_SIZE)?;
             let held = open_unchangeable(&installer)
                 .map_err(|e| format!("Could not open PEAK's installer: {}", e))?;
+            // The folder's name could be made to lead somewhere else after the
+            // check. The real path can't: while the file is open, Windows
+            // doesn't let any folder on that path be renamed or replaced.
+            let installer = system.real_path(&held, &installer)?;
             let signer = system.signer(&held, &installer);
-            Ok::<_, String>((held, signer))
+            Ok::<_, String>((held, installer, signer))
         })
         .await??
     };
@@ -353,15 +361,43 @@ async fn download_and_run(
 
     progress(InstallPhase::Installing.into());
     let system = system.clone();
-    let outcome = blocking(move || {
-        let outcome = system.run(&installer);
-        // Until here, nothing could replace the file that was checked.
+    let attempt = blocking(move || {
+        // It runs as administrator and could load a program library that
+        // someone has put next to it.
+        let attempt = match refuse_unexpected_files(&installer) {
+            Err(reason) => Attempt::NotTrusted(reason),
+            Ok(()) => Attempt::Ran(system.run(&installer)?),
+        };
+        // Until here, the file that was checked stayed the one that ran.
         drop(held);
-        outcome
+        Ok::<_, String>(attempt)
     })
     .await??;
-    log::info!("PEAK's installer ended: {:?}", outcome);
-    Ok(Attempt::Ran(outcome))
+    if let Attempt::Ran(outcome) = &attempt {
+        log::info!("PEAK's installer ended: {:?}", outcome);
+    }
+    Ok(attempt)
+}
+
+/// Fails if anything but the download is in the installer's folder.
+fn refuse_unexpected_files(installer: &Path) -> Result<(), String> {
+    let failed = |e: io::Error| {
+        format!(
+            "Could not check the installer's folder, so it was not run: {}",
+            e
+        )
+    };
+    let folder = installer.parent().unwrap_or(installer);
+    for entry in std::fs::read_dir(folder).map_err(failed)? {
+        let name = entry.map_err(failed)?.file_name();
+        if name != ARCHIVE_NAME && name != INSTALLER_NAME {
+            return Err(format!(
+                "Another program put \"{}\" next to the downloaded installer, so it was not run.",
+                name.to_string_lossy()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Checks at least once.
@@ -425,6 +461,18 @@ fn extract_installer(archive: &Path, dest: &Path, max_size: u64) -> Result<(), S
     Ok(())
 }
 
+/// Turns `\\?\C:\folder` into `C:\folder` and `\\?\UNC\server\share` into
+/// `\\server\share`. None for any other form.
+fn usual_path(path: &str) -> Option<String> {
+    let path = path.strip_prefix(r"\\?\")?;
+    if let Some(share) = path.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{}", share));
+    }
+    let bytes = path.as_bytes();
+    let has_drive = bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == br":\";
+    has_drive.then(|| path.to_string())
+}
+
 /// While the file is open, Windows lets nobody change, replace or delete it.
 fn open_unchangeable(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
@@ -474,9 +522,9 @@ mod tests {
     use crate::hal::library_search::{LibraryInfo, LoadFailure};
     use parking_lot::Mutex;
     use serde_json::json;
-    use std::io::{Cursor, Write};
-    use std::path::PathBuf;
+    use std::io::{Cursor, Seek, Write};
     use std::sync::atomic::AtomicBool;
+    use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
@@ -493,6 +541,11 @@ mod tests {
         state: AppState,
         /// Pressing Cancel while the signature is checked
         cancel_while_verifying: bool,
+        /// Something else appears next to the installer while it is checked
+        plants: Option<&'static str>,
+        download_folder: Mutex<PathBuf>,
+        /// What the name of that folder really leads to
+        real_folder: Mutex<Option<TempDir>>,
         /// Path and contents of the installer that ran, and whether it could
         /// still be cancelled then
         ran: Mutex<Option<(PathBuf, Vec<u8>, bool)>>,
@@ -507,6 +560,9 @@ mod tests {
                 driver_works: AtomicBool::new(false),
                 state: AppState::default(),
                 cancel_while_verifying: false,
+                plants: None,
+                download_folder: Mutex::default(),
+                real_folder: Mutex::new(None),
                 ran: Mutex::new(None),
             }
         }
@@ -563,8 +619,21 @@ mod tests {
             })
         }
 
+        fn real_path(&self, mut installer: &File, path: &Path) -> Result<PathBuf, String> {
+            *self.download_folder.lock() = path.parent().unwrap().to_path_buf();
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join(INSTALLER_NAME);
+            io::copy(&mut installer, &mut File::create(&path).unwrap()).unwrap();
+            installer.rewind().unwrap();
+            *self.real_folder.lock() = Some(folder);
+            Ok(path)
+        }
+
         fn signer(&self, mut installer: &File, path: &Path) -> Result<String, String> {
-            assert!(path.is_file());
+            assert!(path.starts_with(self.real_folder.lock().as_ref().unwrap().path()));
+            if let Some(name) = self.plants {
+                std::fs::write(path.with_file_name(name), b"planted").unwrap();
+            }
             let mut contents = Vec::new();
             installer.read_to_end(&mut contents).unwrap();
             assert_eq!(contents, b"installer");
@@ -657,6 +726,20 @@ mod tests {
     }
 
     #[test]
+    fn paths_get_their_usual_form() {
+        for (path, usual) in [
+            (r"\\?\C:\Users\me\a.exe", Some(r"C:\Users\me\a.exe")),
+            (r"\\?\UNC\server\share\a.exe", Some(r"\\server\share\a.exe")),
+            (r"\\?\Volume{1-2}\a.exe", None),
+            (r"\\?\GLOBALROOT\Device\a.exe", None),
+            (r"\Device\HarddiskVolume1\a.exe", None),
+            ("", None),
+        ] {
+            assert_eq!(usual_path(path).as_deref(), usual, "{path}");
+        }
+    }
+
+    #[test]
     fn extracts_only_the_installer() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("driver.zip");
@@ -701,7 +784,11 @@ mod tests {
         assert_eq!(path.file_name().unwrap(), "PeakOemDrv.exe");
         assert_eq!(contents, b"installer");
         assert!(!could_cancel);
-        assert!(!path.parent().unwrap().exists(), "the folder is deleted");
+        let download_folder = pc.download_folder.lock();
+        assert!(!download_folder.exists(), "the folder is deleted");
+        // Not the name that could be made to lead somewhere else
+        let real_folder = pc.real_folder.lock();
+        assert_eq!(path.parent(), Some(real_folder.as_ref().unwrap().path()));
 
         let mut phases: Vec<_> = progress.iter().map(|step| step.phase).collect();
         phases.dedup();
@@ -741,6 +828,26 @@ mod tests {
             assert!(result.message.is_some());
             assert!(!pc.installer_ran());
         }
+    }
+
+    #[tokio::test]
+    async fn never_runs_an_installer_next_to_something_unexpected() {
+        let url = peak_server().await;
+        let pc = FakePc {
+            plants: Some("version.dll"),
+            ..FakePc::new(InstallOutcome::Done)
+        };
+        let (result, pc, _) = pc.install(&url).await;
+        let result = result.unwrap();
+        assert_eq!(result.result, InstallResult::NotTrusted);
+        assert!(result.message.unwrap().contains("version.dll"));
+        assert!(!pc.installer_ran());
+
+        let pc = FakePc {
+            plants: Some("driver.zip"),
+            ..FakePc::new(InstallOutcome::Done)
+        };
+        assert!(pc.install(&url).await.1.installer_ran());
     }
 
     #[tokio::test]
@@ -932,7 +1039,13 @@ mod tests {
         assert!(std::fs::remove_file(&path).is_err());
         assert!(std::fs::rename(&path, dir.path().join("other.exe")).is_err());
 
-        let error = native::verified_signer(&held, &path).unwrap_err();
+        // The folder can't be exchanged either.
+        assert!(std::fs::rename(dir.path(), dir.path().with_extension("moved")).is_err());
+        let real = native::real_path(&held).unwrap();
+        assert!(!real.to_string_lossy().starts_with(r"\\?\"), "{real:?}");
+        assert!(std::fs::read(&real).unwrap() == std::fs::read(&path).unwrap());
+
+        let error = native::verified_signer(&held, &real).unwrap_err();
         // TRUST_E_NOSIGNATURE
         assert!(error.contains("0x800B0100"), "{}", error);
         drop(held);
