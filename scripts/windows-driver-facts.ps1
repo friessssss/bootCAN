@@ -42,9 +42,13 @@ $ServiceName = 'PCAN_USB'
 # ---------------------------------------------------------------------------
 
 # Error messages can contain paths, so every line goes through here.
-function Hide-PersonalInfo([string]$Text) {
+# -Exact is for values that are facts to collect (certificate names, zip entry
+# names, installed product names and versions). A user or computer name can be
+# an ordinary word, and replacing it there would change the fact.
+function Hide-PersonalInfo([string]$Text, [switch]$Exact) {
     $Text = $Text -replace '[\x00-\x1F\x7F]+', ' '
     $Text = $Text -replace '([A-Za-z]:\\Users\\)[^\\"'']+', '$1<user>'
+    if ($Exact) { return $Text }
     if ($env:USERNAME) {
         $pattern = '(?<![A-Za-z0-9])' + [regex]::Escape($env:USERNAME) + '(?![A-Za-z0-9])'
         $Text = $Text -replace $pattern, '<user>'
@@ -56,13 +60,13 @@ function Hide-PersonalInfo([string]$Text) {
     return $Text
 }
 
-function Write-Line([string]$Text) {
-    Write-Host (Hide-PersonalInfo $Text)
+function Write-Line([string]$Text, [switch]$Exact) {
+    Write-Host (Hide-PersonalInfo $Text -Exact:$Exact)
 }
 
-function Write-Fact([string]$Name, $Value) {
+function Write-Fact([string]$Name, $Value, [switch]$Exact) {
     if ($null -eq $Value -or "$Value" -eq '') { $Value = '(none)' }
-    Write-Line ('  ' + $Name + ': ' + $Value)
+    Write-Line ('  ' + $Name + ': ' + $Value) -Exact:$Exact
 }
 
 # Runs one check. A failure is reported and the next check still runs.
@@ -156,7 +160,7 @@ function Expand-Installer([string]$ZipPath, [string]$InstallerPath) {
     try {
         Write-Fact 'Files in the zip' $zip.Entries.Count
         foreach ($entry in $zip.Entries) {
-            Write-Line ('    ' + $entry.FullName + ' (' + $entry.Length + ' bytes)')
+            Write-Line ('    ' + $entry.FullName + ' (' + $entry.Length + ' bytes)') -Exact
         }
         $found = @($zip.Entries | Where-Object { $_.Name -eq $InstallerName })
         if ($found.Count -ne 1) {
@@ -174,8 +178,8 @@ function Write-SignatureFacts([string]$Path) {
     Write-Fact 'Signature message' $signature.StatusMessage
     $certificate = $signature.SignerCertificate
     if ($certificate) {
-        Write-Fact 'Signer subject' $certificate.Subject
-        Write-Fact 'Signer issuer' $certificate.Issuer
+        Write-Fact 'Signer subject' $certificate.Subject -Exact
+        Write-Fact 'Signer issuer' $certificate.Issuer -Exact
         Write-Fact 'Signer valid until' $certificate.NotAfter.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
     } else {
         Write-Fact 'Signer subject' $null
@@ -235,8 +239,8 @@ function Write-UninstallEntries {
                 $publisher = [string]$entry.GetValue('Publisher')
                 if (($keyName + '|' + $name + '|' + $publisher) -match 'PEAK\s*-|PeakOem|PCAN') {
                     $found++
-                    Write-Fact 'Entry' $name
-                    Write-Fact '  Version' $entry.GetValue('DisplayVersion')
+                    Write-Fact 'Entry' $name -Exact
+                    Write-Fact '  Version' $entry.GetValue('DisplayVersion') -Exact
                     Write-Fact '  Publisher' $publisher
                     Write-Fact '  Registry key' ($keyName + ' (' + $place[2] + ')')
                     Write-Fact '  Hidden from the apps list' ($entry.GetValue('SystemComponent') -eq 1)
