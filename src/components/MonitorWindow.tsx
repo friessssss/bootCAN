@@ -13,7 +13,7 @@ const input = followInput(window);
  * PCX7-style combined window: receive list (or trace) on top, full-width
  * transmit table below, separated by a draggable splitter.
  * Spacebar sends the selected transmit row once, unless a control has the
- * focus or was used last.
+ * focus or was used last, or the last press was outside the transmit list.
  */
 export function MonitorWindow() {
   const viewMode = useCanStore((s) => s.viewMode);

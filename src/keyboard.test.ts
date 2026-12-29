@@ -111,9 +111,37 @@ test("a pressed control counts after it is gone", () => {
   press(closing);
   Object.assign(closing, { parentElement: null, tagName: "DIV" });
   expect(space()).toBe("none");
-  // A press beside every control says nothing new.
-  press(element("DIV"));
-  press({});
+});
+
+// Such as a net's card or the space around a dialog: a click on them does
+// something, but nothing about the element says so.
+test.each<[string, unknown]>([
+  ["a plain part of the page that takes clicks", element("DIV")],
+  ["text in it", element("SPAN", {}, element("DIV"))],
+  ["the space around a dialog", element("DIV", { class: "fixed inset-0" })],
+  ["the page itself", body],
+  ["something that is no element", {}],
+])("after a press on %s Space never sends, until a row is pressed", (_, target) => {
+  const { press, focus, space } = page();
+  press(listRow);
+  press(target);
+  // Even if the list gets the focus back, as when a dialog closes
+  focus(transmitList);
+  expect(space(transmitList)).toBe("none");
+  expect(space()).toBe("none");
+  press(listRow);
+  expect(space()).toBe("send");
+});
+
+test("a focus on a plain part of the page changes nothing", () => {
+  const { press, focus, key, space } = page();
+  press(listRow);
+  key("Tab");
+  focus(element("DIV", { tabindex: "-1" }));
+  expect(space()).toBe("send");
+  press(button);
+  key("Tab");
+  focus(element("DIV", { tabindex: "-1" }));
   expect(space()).toBe("none");
 });
 

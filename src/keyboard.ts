@@ -84,6 +84,8 @@ export function spaceAction(
 /**
  * Follows where the user last pressed or moved the focus: the transmit list or
  * a control. Decided at once, so it still counts when the element is gone.
+ * A press anywhere outside the list counts as a control: parts of the page that
+ * take clicks, such as a net's card, can't always be told from plain ones.
  */
 export function followInput(page: Pick<Window, "addEventListener">): {
   lastUsed: () => SpaceTarget;
@@ -99,7 +101,7 @@ export function followInput(page: Pick<Window, "addEventListener">): {
     "pointerdown",
     (e) => {
       movedByKey = false;
-      lastUsed = targetOf(e) ?? lastUsed;
+      lastUsed = targetOf(e) ?? "control";
     },
     true
   );
