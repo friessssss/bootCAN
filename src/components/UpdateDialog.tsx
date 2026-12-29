@@ -1,7 +1,13 @@
 import { useEffect, useRef } from "react";
 import { useCanStore, useNetName } from "../stores/canStore";
 import { downloadProgress } from "../stores/setupStore";
-import { mayLoseWork, shownStateError, updateView, useUpdateStore } from "../stores/updateStore";
+import {
+  failureLines,
+  mayLoseWork,
+  shownStateError,
+  updateView,
+  useUpdateStore,
+} from "../stores/updateStore";
 import { Link } from "./SetupScreen";
 
 /** Offers the update that was found. Shown while the update store says so. */
@@ -123,11 +129,12 @@ export function UpdateDialog() {
           {step.step === "failed" && (
             <div className="space-y-1.5">
               <div role="alert" className="selectable break-words text-can-text-primary">
-                <p>{step.error}</p>
-                {step.netsLost && <p>Your nets were disconnected. Connect them again yourself.</p>}
+                {failureLines(step, __APP_VERSION__).map((line) => (
+                  <p key={line}>{line}</p>
+                ))}
               </div>
               <p>
-                You still have version {__APP_VERSION__}. You can also get the new one from the{" "}
+                You can also get the new version from the{" "}
                 <Link to="releases" open={openReleasePage}>
                   release page
                 </Link>

@@ -19,6 +19,7 @@ vi.mock("@tauri-apps/plugin-shell", () => ({ open: openUrl }));
 import { cleanupCanStore, useCanStore } from "./canStore";
 import { LINKS, useSetupStore } from "./setupStore";
 import {
+  failureLines,
   mayLoseWork,
   shownStateError,
   updateView,
@@ -85,7 +86,7 @@ describe("updateView", () => {
   });
 
   test("the same error is never shown twice", () => {
-    const failed: UpdateStep = { step: "failed", error: "No location.", netsLost: false };
+    const failed: UpdateStep = { step: "failed", during: "download", error: "No location.", netsLost: false };
     expect(shownStateError("No location.", failed)).toBeNull();
     expect(shownStateError("Something else.", failed)).toBe("Something else.");
     expect(shownStateError("No location.", IDLE)).toBe("No location.");
@@ -113,8 +114,33 @@ describe("updateView", () => {
   });
 
   test("a failed try can be repeated", () => {
-    const failed: UpdateStep = { step: "failed", error: "No.", netsLost: false };
+    const failed: UpdateStep = { step: "failed", during: "install", error: "No.", netsLost: false };
     expect(updateView(state(), UPDATE, failed).disabled).toBe(false);
+  });
+});
+
+describe("failureLines", () => {
+  const failed = { step: "failed", error: "failed to unpack", netsLost: false } as const;
+
+  test("a failed install says so plainly before the technical reason", () => {
+    expect(failureLines({ ...failed, during: "install" }, "0.4.0")).toEqual([
+      "The update couldn't be installed, so you still have version 0.4.0.",
+      "Reason: failed to unpack",
+    ]);
+  });
+
+  test("nets that were disconnected for it are never left out", () => {
+    const lines = failureLines({ ...failed, during: "install", netsLost: true }, "0.4.0");
+    expect(lines).toHaveLength(3);
+    expect(lines[2]).toBe("Your nets were disconnected. Connect them again yourself.");
+  });
+
+  test("a failed download already has a plain message", () => {
+    const error = "The download failed. Check the internet connection and try again. (timed out)";
+    expect(failureLines({ ...failed, during: "download", error }, "0.4.0")).toEqual([
+      error,
+      "You still have version 0.4.0.",
+    ]);
   });
 });
 
@@ -429,6 +455,7 @@ describe("store", () => {
       await store().install();
       expect(store().step).toEqual({
         step: "failed",
+        during: "download",
         error: "The download failed.",
         netsLost: false,
       });
@@ -446,7 +473,12 @@ describe("store", () => {
       await openDialog({ connectedNets: ["a"] });
       answers.install_update = new Error(RECORDING);
       await store().install();
-      expect(store().step).toEqual({ step: "failed", error: RECORDING, netsLost: false });
+      expect(store().step).toEqual({
+        step: "failed",
+        during: "install",
+        error: RECORDING,
+        netsLost: false,
+      });
       expect(can().nets[0].connectionStatus).toBe("connected");
     });
 
@@ -457,14 +489,15 @@ describe("store", () => {
       answers.install_update = () => {
         answers.get_update_state = state();
         listeners.get("went-offline")!({ payload: null });
-        return new Error("Could not install the update: no space");
+        return new Error("failed to unpack: no space");
       };
       await store().install();
 
       expect(can().nets.map((n) => n.connectionStatus)).toEqual(["disconnected", "disconnected"]);
       expect(store().step).toEqual({
         step: "failed",
-        error: "Could not install the update: no space",
+        during: "install",
+        error: "failed to unpack: no space",
         netsLost: true,
       });
       expect(updateView(store().state, store().update, store().step).button).toBe(
@@ -503,7 +536,12 @@ describe("store", () => {
         return new Error("no space");
       };
       await store().install();
-      expect(store().step).toEqual({ step: "failed", error: "no space", netsLost: true });
+      expect(store().step).toEqual({
+        step: "failed",
+        during: "install",
+        error: "no space",
+        netsLost: true,
+      });
     });
 
     test("the release page can be opened", async () => {

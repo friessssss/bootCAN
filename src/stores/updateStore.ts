@@ -11,7 +11,7 @@ export type UpdateStep =
   | { step: "downloading"; progress: UpdateProgress | null; thenInstall: boolean }
   | { step: "installing" }
   /** `netsLost`: nets were disconnected for an install that then failed. */
-  | { step: "failed"; error: string; netsLost: boolean };
+  | { step: "failed"; during: "download" | "install"; error: string; netsLost: boolean };
 
 export interface UpdateView {
   button: string;
@@ -61,6 +61,22 @@ export const mayLoseWork = (s: Pick<CanState, "nets" | "transmitRows">) =>
 export function shownStateError(stateError: string | null, step: UpdateStep): string | null {
   if (step.step === "installing") return null;
   return step.step === "failed" && step.error === stateError ? null : stateError;
+}
+
+/** What the dialog says about a failure, a paragraph each. */
+export function failureLines(
+  { during, error, netsLost }: Extract<UpdateStep, { step: "failed" }>,
+  version: string
+): string[] {
+  const lines =
+    during === "install"
+      ? [
+          `The update couldn't be installed, so you still have version ${version}.`,
+          `Reason: ${error}`,
+        ]
+      : [error, `You still have version ${version}.`];
+  if (netsLost) lines.push("Your nets were disconnected. Connect them again yourself.");
+  return lines;
 }
 
 /** Whether updating would now end more than the user has agreed to. */
@@ -258,7 +274,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       }
       connected = now.connectedNets;
     } catch (error) {
-      set({ step: { step: "failed", error: errorText(error), netsLost: false } });
+      set({ step: { step: "failed", during: "download", error: errorText(error), netsLost: false } });
       return;
     } finally {
       unlisten?.();
@@ -274,7 +290,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       const netsLost = useCanStore
         .getState()
         .nets.some((n) => connected.includes(n.id) && n.connectionStatus === "disconnected");
-      set({ step: { step: "failed", error: errorText(error), netsLost } });
+      set({ step: { step: "failed", during: "install", error: errorText(error), netsLost } });
     }
   },
 

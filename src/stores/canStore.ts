@@ -41,6 +41,8 @@ export interface Notice {
   symbolNetId?: string;
   /** The row whose cyclic message couldn't be sent. */
   unsentRowId?: string;
+  /** That row's job. The notice goes when the row no longer runs it. */
+  unsentJobId?: string;
   /** The separate notices shown together in this one; see `combineNotices`. */
   parts?: Notice[];
 }
@@ -333,15 +335,22 @@ export function removeNotices(matches: (part: Notice) => boolean) {
 const appWideParts = (notice: Notice | null) => noticeParts(notice).filter((p) => p.appWide);
 
 /**
+ * The parts that stay true whatever happens to a project or symbol file: also
+ * those about messages that still can't be sent.
+ */
+const lastingParts = (notice: Notice | null) =>
+  noticeParts(notice).filter((p) => p.appWide || p.unsentRowId);
+
+/**
  * Says why a project didn't open. The session stays, and with it what is
- * wrong with its symbols.
+ * wrong with its messages and symbols.
  */
 function showOpenFailure(text: string, held: Notice[] = []) {
   const { notice, setNotice } = useCanStore.getState();
   const older = noticeParts(notice).filter(
     (p) => p.symbolNetId && !held.some((h) => h.symbolNetId === p.symbolNetId)
   );
-  setNotice(combineNotices([...appWideParts(notice), { kind: "error", text }, ...older, ...held]));
+  setNotice(combineNotices([...lastingParts(notice), { kind: "error", text }, ...older, ...held]));
 }
 
 /** The form in which the backend reads a filter rule, or null if it has none. */
@@ -370,14 +379,20 @@ function dropNotice(prefix: string) {
 }
 
 /** Names the row whose running job couldn't send. The job goes on trying. */
-function showSendFailure(row: TransmitRow, error: string) {
+function showSendFailure(row: TransmitRow, jobId: string, error: string) {
   removeNotices((part) => part.unsentRowId === row.id);
   addNotice({
     kind: "error",
     text: `Couldn't send the cyclic message ${row.name}: ${error}`,
     unsentRowId: row.id,
+    unsentJobId: jobId,
   });
 }
+
+/** Whether the notice is about a job that its row no longer runs. */
+const isSettled = (part: Notice, rows: TransmitRow[]) =>
+  part.unsentRowId !== undefined &&
+  !rows.some((r) => r.id === part.unsentRowId && r.backendJobId === part.unsentJobId);
 
 async function stopJob(jobId: string) {
   try {
@@ -437,7 +452,7 @@ async function startRowJob(id: string) {
     }));
     dropNotice(failure);
     const sendError = earlySendFailures.get(jobId);
-    if (sendError !== undefined) showSendFailure(now, sendError);
+    if (sendError !== undefined) showSendFailure(now, jobId, sendError);
   } catch (e) {
     console.error("Failed to start periodic transmit:", e);
     useCanStore.getState().setNotice({ kind: "error", text: failure + errorText(e) });
@@ -572,7 +587,7 @@ export const useCanStore = create<CanState>((set, get) => ({
       await subscribe<{ jobId: string; error: string }>("periodic-send-failed", (event) => {
         const { jobId, error } = event.payload;
         const row = get().transmitRows.find((r) => r.backendJobId === jobId);
-        if (row) showSendFailure(row, error);
+        if (row) showSendFailure(row, jobId, error);
         // Maybe the start of this job hasn't been answered yet.
         else if (startingRowIds.size > 0) earlySendFailures.set(jobId, error);
       });
@@ -1100,7 +1115,7 @@ export const useCanStore = create<CanState>((set, get) => ({
       } catch (error) {
         const failure = symbolFileFailure(net, filePath, error);
         if (current === currentOpen) {
-          get().setNotice(combineNotices([...appWideParts(get().notice), failure]));
+          get().setNotice(combineNotices([...lastingParts(get().notice), failure]));
         }
         // A newer project is waiting to replace this session.
         else heldFailures = [...heldFailures.filter(isOther), failure];
@@ -1381,11 +1396,11 @@ export const useCanStore = create<CanState>((set, get) => ({
       if (!project.filterLogic && filters.length > 1) {
         const text =
           "This project doesn't say how its filters work together. Check whether messages must match all rules or any of them.";
-        get().setNotice(combineNotices([...appWideParts(get().notice), { kind: "info", text }]));
+        get().setNotice(combineNotices([...lastingParts(get().notice), { kind: "info", text }]));
       }
       if (failures.length > 0) {
         const { notice } = get();
-        const kept = opening === latestOpen ? noticeParts(notice) : appWideParts(notice);
+        const kept = opening === latestOpen ? noticeParts(notice) : lastingParts(notice);
         get().setNotice(combineNotices([...kept, ...failures]));
       }
     } catch (error) {
@@ -1456,6 +1471,13 @@ export const useCanStore = create<CanState>((set, get) => ({
   setPlotTimeWindow: (window: number) => set({ plotTimeWindow: window }),
   setPlotData: (data: Map<string, PlotDataPoint[]>) => set({ plotData: data }),
 }));
+
+// However a job stops: paused, restarted, deleted, or ended by the backend.
+useCanStore.subscribe(({ transmitRows }, previous) => {
+  if (transmitRows !== previous.transmitRows) {
+    removeNotices((part) => isSettled(part, transmitRows));
+  }
+});
 
 // Counts come back from Rust as u64 -> JS number
 type u64Number = number;

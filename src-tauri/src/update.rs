@@ -192,7 +192,7 @@ async fn install_with(
     let offline = session::go_offline(state, emit).await;
     let result = tokio::task::spawn_blocking(install)
         .await
-        .unwrap_or_else(|e| Err(format!("Could not install the update: {}", e)));
+        .unwrap_or_else(|e| Err(e.to_string()));
     if let Err(message) = result {
         if let Err(e) = settings::update(config_dir, |settings| settings.pending_update = None) {
             log::error!("The failed update is still noted: {}", e);
@@ -357,8 +357,8 @@ pub async fn download_update(updates: State<'_, Updates>, app: AppHandle) -> Res
 }
 
 /// Install the downloaded update and start the new version. Only returns if
-/// that failed. By then every net may have been disconnected, which
-/// `went-offline` reports.
+/// that failed, with only the reason: the dialog says the rest. By then every
+/// net may have been disconnected, which `went-offline` reports.
 #[tauri::command]
 pub async fn install_update(
     state: State<'_, AppState>,
@@ -377,7 +377,7 @@ pub async fn install_update(
         move || {
             update
                 .install(package.as_slice())
-                .map_err(|e| format!("Could not install the update: {}", e))
+                .map_err(|e| e.to_string())
         },
     )
     .await?;

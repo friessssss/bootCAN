@@ -679,6 +679,61 @@ test("a problem that is solved takes only its own part of the notice away", asyn
   expect(store().notice!.text).toBe(unsent("r1"));
 });
 
+test.each<[string, Record<string, unknown>, () => Promise<unknown>, string]>([
+  ["a project that can't be read", { load_project: new Error(TOO_NEW) }, () => store().loadProject("/c"), TOO_NEW],
+  [
+    "a project that can't replace the session",
+    { load_project: projectFile(), reset_session: new Error("busy") },
+    () => store().loadProject("/c"),
+    "Couldn't open the project: busy",
+  ],
+  [
+    "a symbol file that can't be loaded",
+    { load_dbc: new Error("line 3") },
+    () => attach("a", "/old.sym"),
+    "Couldn't load symbol file old.sym for a: line 3",
+  ],
+])("%s keeps the notice about a message that still can't be sent", async (_, replies, act, text) => {
+  await startQuietly();
+  useCanStore.setState({ nets: [net("a")], transmitRows: [running("r1", "job1")] });
+  sendFails("job1");
+  answer(replies);
+  await act();
+  expect(store().notice!.text.split("\n").sort()).toEqual([text, unsent("r1")].sort());
+});
+
+test.each<[string, () => unknown]>([
+  ["is stopped", () => store().toggleTransmitRowPaused("r1")],
+  ["is restarted", () => store().updateTransmitRow("r1", { cycleMs: 50 })],
+  ["is deleted", () => store().removeTransmitRow("r1")],
+  ["loses its net", () => store().removeNet("a")],
+  ["ends", () => listeners.get("periodic-jobs-ended")!({ payload: { jobIds: ["job1"] } })],
+])("when a message that can't be sent %s, only its own notice goes", async (_, act) => {
+  await startQuietly();
+  answer({ start_periodic_transmit: "job3" });
+  const rows = [running("r1", "job1"), running("r2", "job2", { netId: "b" })];
+  useCanStore.setState({ nets: [net("a"), net("b")], transmitRows: rows });
+  store().setNotice({ kind: "info", text: "bootCAN is up to date." });
+  sendFails("job1");
+  sendFails("job2");
+  await act();
+  expect(store().notice!.text).toBe(`bootCAN is up to date.\n${unsent("r2")}`);
+});
+
+test("a restarted message that still can't be sent is reported again", async () => {
+  await startQuietly();
+  answer({ start_periodic_transmit: "job2" });
+  useCanStore.setState({ nets: [net("a")], transmitRows: [running("r1", "job1")] });
+  sendFails("job1");
+  await store().updateTransmitRow("r1", { cycleMs: 50 });
+  expect(store().notice).toBeNull();
+  sendFails("job2", "bus off");
+  expect(store().notice!.text).toBe(unsent("r1", "bus off"));
+  // Changing its data or counting goes on with the same job.
+  await store().updateTransmitRow("r1", { data: [2] });
+  expect(store().notice!.text).toBe(unsent("r1", "bus off"));
+});
+
 /**
  * Such a component is drawn again for every change of the store, so also for
  * every step of scrolling in the trace and for every batch of frames.
