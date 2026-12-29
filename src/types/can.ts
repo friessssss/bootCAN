@@ -190,3 +190,30 @@ export interface InstallProgress {
   /** Bytes to download, if known. */
   total: number | null;
 }
+
+// --- Updates of bootCAN ---
+
+/** Answer of check_for_update, null if this is the newest version. */
+export interface UpdateInfo {
+  version: string;
+  /** Release notes from the network. Only ever show them as plain text. */
+  notes: string | null;
+}
+
+/** Answer of get_update_state: what is in the way of an update, and what it would end. */
+export interface UpdateState {
+  recording: boolean;
+  /** Net ids */
+  connectedNets: string[];
+  /** Frames in the retained trace, which a restart loses. */
+  traceFrames: number;
+  /** The Mac app runs from where it can't be replaced. */
+  moveToApplications: boolean;
+}
+
+/** Payload of update-progress, in bytes. */
+export interface UpdateProgress {
+  received: number;
+  /** Null if unknown. */
+  total: number | null;
+}

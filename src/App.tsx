@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useCanStore } from "./stores/canStore";
 import { useSetupStore } from "./stores/setupStore";
+import { useUpdateStore } from "./stores/updateStore";
 import { useApplyFilters } from "./hooks/useApplyFilters";
 import { MonitorWindow } from "./components/MonitorWindow";
 import { PlotPanel } from "./components/PlotPanel";
@@ -10,17 +11,21 @@ import { NoticeBar } from "./components/NoticeBar";
 import { NetManager } from "./components/NetManager";
 import { FilterPanel } from "./components/FilterPanel";
 import { SetupScreen } from "./components/SetupScreen";
+import { UpdateDialog } from "./components/UpdateDialog";
 
 function App() {
   const initializeBackend = useCanStore((s) => s.initializeBackend);
   const viewTab = useCanStore((s) => s.viewTab);
   const screen = useSetupStore((s) => s.screen);
   const checkOnLaunch = useSetupStore((s) => s.checkOnLaunch);
+  const checkForUpdate = useUpdateStore((s) => s.checkOnLaunch);
+  const updateOpen = useUpdateStore((s) => s.open);
 
   useEffect(() => {
     initializeBackend();
     checkOnLaunch();
-  }, [initializeBackend, checkOnLaunch]);
+    checkForUpdate();
+  }, [initializeBackend, checkOnLaunch, checkForUpdate]);
   useApplyFilters();
 
   if (screen === "starting") {
@@ -68,6 +73,7 @@ function App() {
       </div>
 
       <StatusBar />
+      {updateOpen && <UpdateDialog />}
     </div>
   );
 }

@@ -55,7 +55,7 @@
       }
     },
     "shell": {
-      "open": "(?:https://github\\.com/mac-can/PCBUSB-Library/blob/main/LICENSE|https://www\\.peak-system\\.com/support/(?:eula|downloads/drivers)/)"
+      "open": "(?:https://github\\.com/mac-can/PCBUSB-Library/blob/main/LICENSE|https://github\\.com/friessssss/bootCAN/releases/latest|https://www\\.peak-system\\.com/support/(?:eula|downloads/drivers)/)"
     }
   }
 }

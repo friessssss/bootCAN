@@ -593,6 +593,8 @@ test("the app may open these links and nothing else", () => {
     `${LINKS.peakDrivers}x`,
     `x${LINKS.macLicense}`,
     `${LINKS.macLicense}/x`,
+    `${LINKS.releases}/x`,
+    "https://github.com/friessssss/bootCAN/releases",
     "https://example.com/",
     "mailto:a@example.com",
     "file:///etc/passwd",

@@ -489,6 +489,15 @@ export const useCanStore = create<CanState>((set, get) => ({
         }));
       });
 
+      // Everything was stopped, for an update or another project. Nothing
+      // connects again by itself.
+      await subscribe<null>("went-offline", () => {
+        set((s) => ({
+          nets: s.nets.map((n) => ({ ...n, connectionStatus: "disconnected" })),
+          playbackState: "stopped",
+        }));
+      });
+
       // Batched frame delivery (~30 Hz): one store update per batch
       await subscribe<CanFrame[]>("can-message-batch", (event) => {
         const state = get();
@@ -722,8 +731,15 @@ export const useCanStore = create<CanState>((set, get) => ({
     }
     if (get().playbackState !== "stopped") {
       await invoke("stop_playback");
+      set({ playbackState: "stopped" });
     }
-    const status = await invoke<TraceStatus>("start_trace");
+    let status: TraceStatus;
+    try {
+      status = await invoke<TraceStatus>("start_trace");
+    } catch (error) {
+      get().setNotice({ kind: "error", text: errorText(error) });
+      return;
+    }
     set({
       isRecording: true,
       traceEpoch: status.epoch,

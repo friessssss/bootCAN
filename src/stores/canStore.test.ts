@@ -137,7 +137,7 @@ test.each(["get_interfaces", "a listener"])(
     expect(timer).not.toHaveBeenCalled();
 
     await store().initializeBackend();
-    expect(listeners.size).toBe(6);
+    expect(listeners.size).toBe(7);
     expect(timer).toHaveBeenCalledTimes(1);
     timer.mockRestore();
   }
@@ -886,4 +886,28 @@ test("addNet without values keeps the defaults", () => {
   expect(store().nets).toMatchObject([
     { name: "Net 1", assignedDeviceId: null, bitrate: 500000, connectionStatus: "disconnected" },
   ]);
+});
+
+test("going offline disconnects every net and stops playback", async () => {
+  await store().initializeBackend();
+  useCanStore.setState({
+    nets: [net("a"), net("b", "connecting"), net("c", "error"), net("d", "disconnected")],
+    playbackState: "playing",
+  });
+  listeners.get("went-offline")!({ payload: null });
+  expect(store().nets.map((n) => n.connectionStatus)).toEqual(Array(4).fill("disconnected"));
+  expect(store().playbackState).toBe("stopped");
+});
+
+test("a refused recording is shown and changes nothing", async () => {
+  const refusal = "Recording can't start while bootCAN is being updated.";
+  invoke.mockImplementation(async (name) => {
+    if (name === "start_trace") throw refusal;
+  });
+  useCanStore.setState({ playbackState: "playing", traceFrameCount: 3 });
+  await store().toggleRecording();
+  expect(store().notice).toEqual({ kind: "error", text: refusal });
+  expect(store()).toMatchObject({ isRecording: false, traceFrameCount: 3 });
+  // Playback was stopped to make room for the recording.
+  expect(store().playbackState).toBe("stopped");
 });

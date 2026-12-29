@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useCanStore, useAnyConnected } from "../stores/canStore";
 import { useSetupStore } from "../stores/setupStore";
+import { useUpdateStore } from "../stores/updateStore";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   PlayIcon,
@@ -93,12 +94,14 @@ export function Toolbar() {
         : "text-can-text-secondary hover:text-can-text-primary"
     }`;
 
+  // Labels go as the window gets narrower, so that everything fits down to the
+  // smallest window (1000 px), also with "Update available" shown.
   return (
-    <header className="h-12 px-3 flex items-center gap-3 bg-can-bg-secondary border-b border-can-border overflow-hidden">
+    <header className="h-12 px-3 flex items-center gap-2 min-[1200px]:gap-3 bg-can-bg-secondary border-b border-can-border overflow-hidden">
       {/* Left - Logo & Title */}
       <div className="flex items-center gap-2 shrink-0">
         <img src="/can-icon.svg" alt="CAN" className="w-7 h-7" />
-        <h1 className="text-lg font-semibold text-can-text-primary hidden xl:block">bootCAN</h1>
+        <h1 className="text-lg font-semibold text-can-text-primary hidden min-[1500px]:block">bootCAN</h1>
       </div>
 
       <div className="w-px h-6 bg-can-border shrink-0" />
@@ -123,7 +126,7 @@ export function Toolbar() {
           title="Pause the display. A background trace keeps recording."
         >
           {isPaused ? <PlayIcon className="w-4 h-4" /> : <PauseIcon className="w-4 h-4" />}
-          <span className="hidden md:inline">{isPaused ? "Resume" : "Pause"}</span>
+          <span className="hidden min-[1200px]:inline">{isPaused ? "Resume" : "Pause"}</span>
         </button>
 
         <button
@@ -132,7 +135,7 @@ export function Toolbar() {
           title="Clear the receive list and the retained trace"
         >
           <TrashIcon className="w-4 h-4" />
-          <span className="hidden md:inline">Clear</span>
+          <span className="hidden min-[1200px]:inline">Clear</span>
         </button>
 
         <button
@@ -148,7 +151,7 @@ export function Toolbar() {
           }
         >
           {isRecording ? <StopIcon className="w-4 h-4" /> : <RecordIcon className="w-4 h-4" />}
-          <span className="hidden md:inline">{isRecording ? "Stop" : "Record"}</span>
+          <span className="hidden min-[1200px]:inline">{isRecording ? "Stop" : "Record"}</span>
         </button>
 
         <select
@@ -177,12 +180,12 @@ export function Toolbar() {
           }
         >
           <ArrowUpTrayIcon className="w-4 h-4" />
-          <span className="hidden xl:inline">Export</span>
+          <span className="hidden min-[1400px]:inline">Export</span>
         </button>
 
         {viewTab === "monitor" && (
           <>
-            <div className="w-px h-6 bg-can-border mx-1 shrink-0" />
+            <div className="w-px h-6 bg-can-border mx-1 shrink-0 hidden min-[1500px]:block" />
 
             {/* Receive view mode */}
             <div className="flex items-center bg-can-bg-tertiary rounded-md p-0.5 shrink-0">
@@ -202,7 +205,7 @@ export function Toolbar() {
               </button>
             </div>
 
-            <div className="w-px h-6 bg-can-border mx-1 shrink-0" />
+            <div className="w-px h-6 bg-can-border mx-1 shrink-0 hidden min-[1500px]:block" />
 
             <button
               onClick={handleSaveProject}
@@ -210,7 +213,7 @@ export function Toolbar() {
               title="Save project (nets, filters, transmit list)"
             >
               <SaveIcon className="w-4 h-4" />
-              <span className="hidden xl:inline">Save</span>
+              <span className="hidden min-[1400px]:inline">Save</span>
             </button>
 
             <button
@@ -219,13 +222,13 @@ export function Toolbar() {
               title="Open project"
             >
               <FolderOpenIcon className="w-4 h-4" />
-              <span className="hidden xl:inline">Open</span>
+              <span className="hidden min-[1400px]:inline">Open</span>
             </button>
           </>
         )}
       </div>
 
-      {/* Right - Setup & version */}
+      {/* Right - Setup, update & version */}
       <button
         onClick={openSetup}
         className="btn btn-secondary flex items-center gap-1.5 ml-auto shrink-0"
@@ -233,10 +236,53 @@ export function Toolbar() {
         aria-label="Check setup"
       >
         <CheckCircleIcon className="w-4 h-4" />
-        <span className="hidden min-[1320px]:inline">Check setup</span>
+        <span className="hidden min-[1400px]:inline">Check setup</span>
       </button>
-      <div className="text-xs text-can-text-muted shrink-0 hidden xl:block">v{__APP_VERSION__}</div>
+      <UpdateButtons />
     </header>
+  );
+}
+
+/** "Update available" if there is one, and the version, which looks for one. */
+function UpdateButtons() {
+  const update = useUpdateStore((s) => s.update);
+  const checking = useUpdateStore((s) => s.checking);
+  const dialogOpen = useUpdateStore((s) => s.open);
+  const openDialog = useUpdateStore((s) => s.openDialog);
+  const checkNow = useUpdateStore((s) => s.checkNow);
+  const button = useRef<HTMLButtonElement>(null);
+
+  // Closing the dialog brings the keyboard back here.
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (wasOpen.current && !dialogOpen) button.current?.focus();
+    wasOpen.current = dialogOpen;
+  }, [dialogOpen]);
+
+  return (
+    <>
+      {update && (
+        <button
+          ref={button}
+          onClick={openDialog}
+          className="btn btn-primary shrink-0"
+          title={`bootCAN ${update.version} is available`}
+        >
+          Update available
+        </button>
+      )}
+      <button
+        onClick={checkNow}
+        className="rounded-sm text-xs text-can-text-secondary hover:text-can-text-primary shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-can-accent-blue"
+        title="Check for updates"
+        aria-label={`v${__APP_VERSION__}, check for updates`}
+      >
+        {checking ? "Checking…" : `v${__APP_VERSION__}`}
+      </button>
+      <span role="status" className="sr-only">
+        {checking ? "Checking for updates…" : ""}
+      </span>
+    </>
   );
 }
 

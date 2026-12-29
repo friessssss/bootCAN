@@ -273,7 +273,7 @@ function DriverRow({ view }: { view: SetupView }) {
 }
 
 /** Opens in the browser. A normal link would replace the app's own window. */
-function Link({ to, children }: { to: keyof typeof LINKS; children: React.ReactNode }) {
+export function Link({ to, children }: { to: keyof typeof LINKS; children: React.ReactNode }) {
   const openLink = useSetupStore((s) => s.openLink);
   return (
     <button

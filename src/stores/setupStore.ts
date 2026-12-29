@@ -13,6 +13,7 @@ export const LINKS = {
   macLicense: "https://github.com/mac-can/PCBUSB-Library/blob/main/LICENSE",
   peakLicense: "https://www.peak-system.com/support/eula/",
   peakDrivers: "https://www.peak-system.com/support/downloads/drivers/",
+  releases: "https://github.com/friessssss/bootCAN/releases/latest",
 };
 
 export type InstallState =
@@ -231,6 +232,17 @@ function adapterRow({ platform, adapter }: SetupStatus, seenForMs: number): RowV
   }
 }
 
+/** How far a download is. `percent` is null if its size is unknown. */
+export function downloadProgress({ received, total }: { received: number; total: number | null }) {
+  const megabytes = (bytes: number) => Math.round(bytes / 1_000_000);
+  return total
+    ? {
+        text: `${megabytes(received)} of ${megabytes(total)} MB`,
+        percent: Math.min(100, Math.floor((received / total) * 100)),
+      }
+    : { text: `${megabytes(received)} MB`, percent: null };
+}
+
 function progressView(
   platform: string,
   { progress, cancelling }: Extract<InstallState, { step: "running" }>
@@ -239,16 +251,7 @@ function progressView(
   const canCancel =
     platform === "windows" && !cancelling && (phase === "downloading" || phase === "verifying");
   if (progress?.phase !== "downloading") return { text: null, percent: null, canCancel };
-
-  const { received, total } = progress;
-  const megabytes = (bytes: number) => Math.round(bytes / 1_000_000);
-  return total
-    ? {
-        text: `${megabytes(received)} of ${megabytes(total)} MB`,
-        percent: Math.min(100, Math.floor((received / total) * 100)),
-        canCancel,
-      }
-    : { text: `${megabytes(received)} MB`, percent: null, canCancel };
+  return { ...downloadProgress(progress), canCancel };
 }
 
 /** Plain text to send to whoever helps with a problem. */
