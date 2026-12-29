@@ -6,6 +6,7 @@ pub mod filter;
 pub mod message;
 pub mod project;
 pub mod session;
+pub mod settings;
 pub mod trace_buffer;
 pub mod trace_export;
 pub mod trace_logger;

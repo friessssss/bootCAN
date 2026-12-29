@@ -95,6 +95,14 @@ impl Channel {
         self.last_connection
     }
 
+    /// Id of the interface this channel has open. It stays open after a
+    /// receive error, until the channel is disconnected.
+    pub fn held_interface(&self) -> Option<&str> {
+        self.interface
+            .is_some()
+            .then_some(self.config.interface_id.as_str())
+    }
+
     /// Swap the driver of a connected channel for a fake one.
     #[cfg(test)]
     pub fn replace_interface(&mut self, interface: Box<dyn CanInterface>) {

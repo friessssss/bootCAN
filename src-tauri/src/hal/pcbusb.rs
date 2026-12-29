@@ -288,7 +288,6 @@ impl PcbusbApi {
     }
 
     /// Which library is in use, or why there is none. Loads it if needed.
-    #[allow(dead_code)] // Not called until the setup status needs it.
     pub fn load_state() -> Result<LibraryInfo, LoadFailure> {
         let (path, api) = Self::load()?;
         Ok(LibraryInfo {

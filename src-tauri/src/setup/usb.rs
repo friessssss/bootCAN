@@ -7,6 +7,9 @@ use std::sync::Once;
 /// USB vendor ID of PEAK-System
 const PEAK_VENDOR_ID: u16 = 0x0C72;
 
+/// Name of an adapter that isn't in the list below
+pub const UNKNOWN_MODEL: &str = "PEAK adapter";
+
 /// A PEAK adapter plugged into this computer
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,7 +26,7 @@ pub fn model_name(product_id: u16) -> String {
         0x0012 => "PCAN-USB FD",
         0x0013 => "PCAN-Chip USB",
         0x0014 => "PCAN-USB X6",
-        _ => "PEAK adapter",
+        _ => UNKNOWN_MODEL,
     }
     .to_string()
 }

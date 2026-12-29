@@ -1,8 +1,6 @@
 mod commands;
 mod core;
 mod hal;
-// Nothing calls this until the setup commands are added
-#[allow(dead_code)]
 mod setup;
 
 use commands::*;
@@ -14,8 +12,9 @@ use core::trace_buffer::TraceRecorder;
 use core::trace_logger::TraceLogger;
 use core::trace_player::TracePlayer;
 use parking_lot::{Mutex, RwLock};
+use setup::{finish_setup, get_setup_status};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex as TokioMutex, RwLock as TokioRwLock};
 use tokio::task::JoinHandle;
@@ -59,6 +58,8 @@ pub struct AppState {
     pub channel_tasks: Arc<Mutex<HashMap<String, Vec<JoinHandle<()>>>>>,
     /// Trace playback loop
     pub playback_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// The driver installer asked for a restart of the computer
+    pub driver_restart_required: Arc<AtomicBool>,
 }
 
 impl Default for AppState {
@@ -76,6 +77,7 @@ impl Default for AppState {
             net_guards: Arc::new(Mutex::new(HashMap::new())),
             channel_tasks: Arc::new(Mutex::new(HashMap::new())),
             playback_task: Arc::new(Mutex::new(None)),
+            driver_restart_required: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -202,6 +204,8 @@ pub fn run() {
             save_project,
             load_project,
             reset_session,
+            get_setup_status,
+            finish_setup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
