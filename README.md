@@ -3,7 +3,7 @@
 A modern, cross-platform CAN network monitoring and analysis tool built with Rust and React.
 It sends and receives classic CAN frames. CAN FD is not supported yet.
 
-**Version 0.3.2**
+**Version 0.4.0**
 
 ## Features
 
