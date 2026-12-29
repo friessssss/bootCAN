@@ -55,6 +55,12 @@ const PEAK_WEBSITE: DriverAction = { action: "website", label: "Open PEAK's webs
 /** How long a new adapter may take until the driver lists it. */
 const ADAPTER_PATIENCE_MS = 15_000;
 
+/** An adapter is only ready if the app could load a driver, wherever that came from. */
+const worksUnsupported = (
+  driver: SetupStatus["driver"]["state"],
+  adapter: SetupStatus["adapter"]
+) => driver === "unsupported" && adapter.state === "ready";
+
 /**
  * What the setup screen shows. `adapterSeenForMs` is how long the adapter has
  * been plugged in without the working driver listing it.
@@ -70,7 +76,8 @@ export function setupView(
   const outcome = install.step === "ended" ? install.outcome : null;
   // The status may not have caught up with the installer yet.
   const state = outcome?.result === "restartRequired" ? "restartRequired" : status.driver.state;
-  const works = state === "ready" || state === "updateRecommended";
+  const works =
+    state === "ready" || state === "updateRecommended" || worksUnsupported(state, adapter);
 
   const driverActions: DriverAction[] = [];
   if (!running && state !== "restartRequired") {
@@ -129,7 +136,7 @@ function row(tone: RowView["tone"], title: string, lines: string[] = []): RowVie
 }
 
 function driverRow(
-  { platform, driver, installAction }: SetupStatus,
+  { platform, driver, adapter, installAction }: SetupStatus,
   state: SetupStatus["driver"]["state"],
   install: InstallState
 ): RowView {
@@ -185,6 +192,9 @@ function driverRow(
     case "restartRequired":
       return row("attention", "Restart needed", ["Restart the PC to finish installing the driver."]);
     case "unsupported":
+      if (worksUnsupported(state, adapter)) {
+        return row("ok", `Working${version}, but bootCAN can't update it on this PC`);
+      }
       view = row("attention", "bootCAN can't install it on this PC", [
         "PEAK's website shows which driver fits.",
       ]);
@@ -291,7 +301,7 @@ interface SetupState {
 }
 
 const CHECK_INTERVAL_MS = 2_000;
-/** After this long without an answer, the app goes on without it. */
+/** After this long without an answer, the app goes on without it, or asks again. */
 const CHECK_TIMEOUT_MS = 5_000;
 
 /** Numbers of the last check that was started and of the newest one shown. */
@@ -300,40 +310,46 @@ let shownCheck = 0;
 /** When the adapter was first seen not responding. */
 let silentSince: number | null = null;
 
-/** Asks the backend for the status and shows it, unless a newer answer is shown. */
-async function check(): Promise<SetupStatus> {
-  const number = ++startedCheck;
-  /** Whether this answer is the newest, which it then counts as. */
-  const isNewest = () => {
-    if (number < shownCheck) return false;
-    shownCheck = number;
-    return true;
-  };
+/** Shows the answer to check `number`, unless a newer answer is shown. */
+function showCheck(number: number, answer: Partial<SetupState>) {
+  if (number < shownCheck) return;
+  shownCheck = number;
+  useSetupStore.setState(answer);
+}
+
+/** Asks the backend for the status and shows the answer, however late it is. */
+async function askForStatus(number: number): Promise<SetupStatus> {
   try {
     const status = await invoke<SetupStatus>("get_setup_status");
-    if (isNewest()) {
+    if (number >= shownCheck) {
       if (status.adapter.state !== "notResponding") silentSince = null;
       else silentSince ??= Date.now();
-      useSetupStore.setState({
-        status,
-        checkError: null,
-        adapterSeenForMs: silentSince === null ? 0 : Date.now() - silentSince,
-      });
     }
+    showCheck(number, {
+      status,
+      checkError: null,
+      adapterSeenForMs: silentSince === null ? 0 : Date.now() - silentSince,
+    });
     return status;
   } catch (error) {
-    if (isNewest()) useSetupStore.setState({ checkError: errorText(error) });
+    showCheck(number, { checkError: errorText(error) });
     throw error;
   }
 }
 
-/** Like `check`, but fails if there is no answer in time. */
-async function checkInTime(): Promise<SetupStatus> {
+/** Checks the driver and adapter. Fails if there is no answer in time. */
+async function check(): Promise<SetupStatus> {
+  const number = ++startedCheck;
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject("the check took too long"), CHECK_TIMEOUT_MS);
+    timer = setTimeout(() => {
+      const error = "the check took too long";
+      // Not an answer, so the real one can still replace it.
+      if (number >= shownCheck) useSetupStore.setState({ checkError: error });
+      reject(error);
+    }, CHECK_TIMEOUT_MS);
   });
-  return Promise.race([check(), timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([askForStatus(number), timeout]).finally(() => clearTimeout(timer));
 }
 
 const driverWorks = ({ driver }: SetupStatus) =>
@@ -360,15 +376,28 @@ function rememberDriver(worked: boolean) {
   }
 }
 
-/** Says how an install ended to someone who has left the screen. */
-function installNotice(installState: InstallState): Notice | null {
-  const worked =
-    installState.step === "ended" &&
-    (installState.outcome.result === "installed" ||
-      installState.outcome.result === "restartRequired");
-  if (worked) {
-    const { message } = installState.outcome;
-    return { kind: "info", text: message ?? "The driver is installed." };
+/**
+ * Says how an install ended to someone who has left the screen. `recheck` is
+ * the status after the install, or why there is none.
+ */
+function installNotice(
+  installState: InstallState,
+  recheck: SetupStatus | { error: string }
+): Notice {
+  if (installState.step === "ended" && installState.outcome.result === "restartRequired") {
+    return {
+      kind: "info",
+      text: installState.outcome.message ?? "Restart the PC to finish installing the driver.",
+    };
+  }
+  if (installState.step === "ended" && installState.outcome.result === "installed") {
+    const failure = { kind: "error", action: "checkSetup" } as const;
+    if ("error" in recheck) {
+      return { ...failure, text: `Couldn't check whether the new driver works: ${recheck.error}` };
+    }
+    if (driverWorks(recheck)) return { kind: "info", text: "The driver is installed." };
+    const { detail } = recheck.driver;
+    return { ...failure, text: `The new driver doesn't work.${detail ? ` ${detail}` : ""}` };
   }
   const reason =
     installState.step === "failed"
@@ -398,7 +427,7 @@ export const useSetupStore = create<SetupState>((set, get) => ({
     launching = true;
     const { setNotice } = useCanStore.getState();
     try {
-      const status = await checkInTime();
+      const status = await check();
       if (driverWorks(status)) {
         rememberDriver(true);
       } else if (!status.showOnLaunch && driverWorked()) {
@@ -472,14 +501,14 @@ export const useSetupStore = create<SetupState>((set, get) => ({
       unlisten?.();
     }
     // First, so that the old status doesn't show up again in between.
-    await checkInTime().catch(() => {});
+    const recheck = await check().catch((error) => ({ error: errorText(error) }));
     set({ installState });
 
     if (installState.step === "ended" && installState.outcome.result === "notTrusted") {
       await get().openLink("peakDrivers");
     }
     if (get().screen !== "setup") {
-      useCanStore.getState().setNotice(installNotice(installState));
+      useCanStore.getState().setNotice(installNotice(installState, recheck));
     }
   },
 

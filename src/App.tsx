@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useCanStore } from "./stores/canStore";
 import { useSetupStore } from "./stores/setupStore";
+import { useApplyFilters } from "./hooks/useApplyFilters";
 import { MonitorWindow } from "./components/MonitorWindow";
 import { PlotPanel } from "./components/PlotPanel";
 import { Toolbar } from "./components/Toolbar";
@@ -20,6 +21,7 @@ function App() {
     initializeBackend();
     checkOnLaunch();
   }, [initializeBackend, checkOnLaunch]);
+  useApplyFilters();
 
   if (screen === "starting") {
     // Normally over before the text fades in

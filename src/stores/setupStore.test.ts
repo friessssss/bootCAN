@@ -188,6 +188,21 @@ describe("setupView", () => {
     expect(actions(view)).toEqual(["website"]);
   });
 
+  test("a working driver on an unsupported PC doesn't hide the success", () => {
+    const works = status({
+      platform: "windows",
+      driver: { state: "unsupported", version: "5.1.6", detail: "Only x64." },
+      installAction: "website",
+    });
+    const view = setupView(works, IDLE, 0);
+    expect(view.primary).toBe("createNet");
+    expect(view.leaveLabel).toBe("Start");
+    expect(view.driver.tone).toBe("ok");
+    expect(view.driver.title).toBe("Working, version 5.1.6, but bootCAN can't update it on this PC");
+    expect(actions(view)).toEqual(["website"]);
+    expect(setupView(works, IDLE, 0, true).primary).toBe("start");
+  });
+
   test("a needed restart leaves only continuing", () => {
     const fresh = windowsMissing({
       driver: { state: "restartRequired" },
@@ -354,10 +369,42 @@ describe("setupStore", () => {
   });
 
   test("a slow check is not started twice", async () => {
+    let answerSlow!: (value: SetupStatus) => void;
+    answers.get_setup_status = new Promise((resolve) => (answerSlow = resolve));
+    const stop = store().watch();
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(callsTo("get_setup_status")).toHaveLength(1);
+    answerSlow(status());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store().status).not.toBeNull();
+    expect(store().checkError).toBeNull();
+    stop();
+  });
+
+  test("a check that never answers is shown, and the next one still runs", async () => {
     answers.get_setup_status = new Promise(() => {});
     const stop = store().watch();
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(callsTo("get_setup_status")).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(store().checkError).toBe("the check took too long");
+    answers.get_setup_status = status();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(store().checkError).toBeNull();
+    expect(store().status!.driver.state).toBe("ready");
+    stop();
+  });
+
+  test("an answer that is always late is still used", async () => {
+    let answerLate!: (value: SetupStatus) => void;
+    answers.get_setup_status = new Promise((resolve) => (answerLate = resolve));
+    const stop = store().watch();
+    await vi.advanceTimersByTimeAsync(5_500);
+    answers.get_setup_status = new Promise(() => {});
+    // The second check has taken too long as well.
+    await vi.advanceTimersByTimeAsync(6_000);
+    answerLate(status());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store().status!.driver.state).toBe("ready");
+    expect(store().checkError).toBeNull();
     stop();
   });
 
@@ -440,6 +487,54 @@ describe("setupStore", () => {
     await installing;
     expect(can().notice).toMatchObject({ kind: "error", action: "checkSetup" });
     expect(can().notice!.text).toContain("No internet.");
+  });
+
+  describe("the notice after leaving during an install", () => {
+    const leaveDuringInstall = async (
+      outcome: Partial<DriverInstall>,
+      recheck: SetupStatus | Error | Promise<never>
+    ) => {
+      let end!: (value: DriverInstall) => void;
+      answers.install_driver = new Promise((resolve) => (end = resolve));
+      store().openScreen();
+      const installing = store().install();
+      await store().finish();
+      answers.get_setup_status = recheck;
+      end({ result: "installed", action: "nothing", message: null, ...outcome });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await installing;
+      return can().notice!;
+    };
+    const failure = { kind: "error", action: "checkSetup" };
+
+    test("says installed when the check afterwards says it works", async () => {
+      const notice = await leaveDuringInstall({}, status());
+      expect(notice).toEqual({ kind: "info", text: "The driver is installed." });
+    });
+
+    test("is an error when the driver doesn't work", async () => {
+      const broken = macMissing({ driver: { state: "broken", detail: "wrong architecture" } });
+      const notice = await leaveDuringInstall({}, broken);
+      expect(notice).toMatchObject(failure);
+      expect(notice.text).toBe("The new driver doesn't work. wrong architecture");
+    });
+
+    test.each([
+      ["fails", new Error("no USB"), "no USB"],
+      ["never answers", new Promise<never>(() => {}), "the check took too long"],
+    ])("is an error when the check %s", async (_, recheck, reason) => {
+      const notice = await leaveDuringInstall({}, recheck);
+      expect(notice).toMatchObject(failure);
+      expect(notice.text).toBe(`Couldn't check whether the new driver works: ${reason}`);
+    });
+
+    test("asks for a needed restart instead", async () => {
+      const notice = await leaveDuringInstall({ result: "restartRequired" }, windowsMissing());
+      expect(notice).toEqual({
+        kind: "info",
+        text: "Restart the PC to finish installing the driver.",
+      });
+    });
   });
 
   test("an installer that isn't trusted opens PEAK's website", async () => {

@@ -6,11 +6,12 @@ import {
   PlayIcon,
   PauseIcon,
   TrashIcon,
-  ArrowDownTrayIcon,
+  ArrowUpTrayIcon,
   RecordIcon,
   StopIcon,
   FolderOpenIcon,
   CheckCircleIcon,
+  SaveIcon,
 } from "./icons";
 
 type ExportFormat = "mcap" | "trc" | "csv";
@@ -175,7 +176,7 @@ export function Toolbar() {
                 : "Export a CSV trace"
           }
         >
-          <ArrowDownTrayIcon className="w-4 h-4" />
+          <ArrowUpTrayIcon className="w-4 h-4" />
           <span className="hidden xl:inline">Export</span>
         </button>
 
@@ -208,7 +209,7 @@ export function Toolbar() {
               className="btn btn-secondary flex items-center gap-1.5 shrink-0"
               title="Save project (nets, filters, transmit list)"
             >
-              <ArrowDownTrayIcon className="w-4 h-4" />
+              <SaveIcon className="w-4 h-4" />
               <span className="hidden xl:inline">Save</span>
             </button>
 

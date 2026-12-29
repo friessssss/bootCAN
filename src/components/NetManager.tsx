@@ -19,6 +19,18 @@ export const BITRATES = [
   { value: 10_000, label: "10 kbit/s" },
 ];
 
+function chooseSymbolFile(): Promise<string | null> {
+  return open({
+    title: "Attach Symbol File",
+    filters: [
+      { name: "Symbol Files", extensions: ["sym", "dbc"] },
+      { name: "PCAN Symbol", extensions: ["sym"] },
+      { name: "DBC", extensions: ["dbc"] },
+    ],
+    multiple: false,
+  });
+}
+
 /**
  * PCAN-style Nets: named bus definitions (name + bitrate + symbol file) that
  * are bound to auto-detected hardware. Nets persist in the project even when
@@ -36,6 +48,7 @@ export function NetManager() {
   const connectNet = useCanStore((s) => s.connectNet);
   const disconnectNet = useCanStore((s) => s.disconnectNet);
   const attachSymbolFile = useCanStore((s) => s.attachSymbolFile);
+  const setNotice = useCanStore((s) => s.setNotice);
   const removeSymbolFile = useCanStore((s) => s.removeSymbolFile);
 
   const assignedIds = new Set(nets.map((n) => n.assignedDeviceId).filter(Boolean));
@@ -78,17 +91,10 @@ export function NetManager() {
           onConnect={() => connectNet(net.id)}
           onDisconnect={() => disconnectNet(net.id)}
           onLoadSymbols={async () => {
-            const filePath = await open({
-              title: "Attach Symbol File",
-              filters: [
-                { name: "Symbol Files", extensions: ["sym", "dbc"] },
-                { name: "PCAN Symbol", extensions: ["sym"] },
-                { name: "DBC", extensions: ["dbc"] },
-              ],
-              multiple: false,
-            });
-            if (filePath && typeof filePath === "string") {
-              await attachSymbolFile(net.id, filePath);
+            try {
+              await attachSymbolFile(net.id, chooseSymbolFile);
+            } catch (error) {
+              setNotice({ kind: "error", text: `Couldn't open the file dialog: ${error}` });
             }
           }}
           onRemoveSymbols={() => removeSymbolFile(net.id)}

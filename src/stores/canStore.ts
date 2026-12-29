@@ -35,6 +35,8 @@ export interface Notice {
   text: string;
   /** The parts of `text` about symbol files, so each can be cleared alone. */
   symbolFailures?: SymbolFailure[];
+  /** What `text` says before those parts. */
+  lead?: string;
   /** Adds a button that opens the setup screen. */
   action?: "checkSetup";
 }
@@ -56,6 +58,8 @@ interface CanState {
 
   // Filter rules (mirrors backend FilterSet per active net)
   filters: Array<{ type: string; [key: string]: any }>;
+  /** Whether a message has to match all rules or any of them. */
+  filterLogic: "and" | "or";
 
   // Message buffers
   traceMessages: CanFrame[];
@@ -144,7 +148,11 @@ interface CanState {
   disconnectNet: (id: string) => Promise<void>;
   /** Throws if the file can't be used; `attachSymbolFile` shows a notice instead. */
   loadSymbolFile: (netId: string, filePath: string) => Promise<void>;
-  attachSymbolFile: (netId: string, filePath: string) => Promise<void>;
+  /**
+   * Lets the user choose a file, null for none. Does nothing if another
+   * project was opened meanwhile.
+   */
+  attachSymbolFile: (netId: string, chooseFile: () => Promise<string | null>) => Promise<void>;
   removeSymbolFile: (netId: string) => void;
 
   // Transmit
@@ -165,6 +173,9 @@ interface CanState {
 
   // Filters
   setFilters: (filters: Array<{ type: string; [key: string]: any }>) => void;
+  setFilterLogic: (logic: "and" | "or") => void;
+  /** Sends the filters to every net. */
+  applyFilters: () => void;
 
   // Project
   saveProject: (filePath: string) => Promise<void>;
@@ -199,6 +210,11 @@ let latestOpen = 0;
 let currentOpen = 0;
 /** Number of the open whose project is shown. */
 let shownOpen = 0;
+/**
+ * Failed attaches that a waiting open is about to make irrelevant. They are
+ * only shown if that open fails and the session stays.
+ */
+let heldFailures: SymbolFailure[] = [];
 /** Resolves when every earlier turn is over; see `takeSessionTurn`. */
 let sessionFree: Promise<void> = Promise.resolve();
 
@@ -273,9 +289,46 @@ function symbolFileFailure(net: Net, filePath: string, error: unknown): SymbolFa
   };
 }
 
-function symbolNotice(symbolFailures: SymbolFailure[]): Notice | null {
-  if (symbolFailures.length === 0) return null;
-  return { kind: "error", text: symbolFailures.map((f) => f.text).join("\n"), symbolFailures };
+function symbolNotice(symbolFailures: SymbolFailure[], lead?: string): Notice | null {
+  if (symbolFailures.length === 0) return lead ? { kind: "error", text: lead } : null;
+  const texts = symbolFailures.map((f) => f.text);
+  return {
+    kind: "error",
+    text: (lead ? [lead, ...texts] : texts).join("\n"),
+    symbolFailures,
+    lead,
+  };
+}
+
+/**
+ * Says why a project didn't open. The session stays, and with it what is
+ * wrong with its symbols.
+ */
+function showOpenFailure(text: string, held: SymbolFailure[] = []) {
+  const { notice, setNotice } = useCanStore.getState();
+  const shown = notice?.symbolFailures ?? [];
+  const older = shown.filter((f) => !held.some((h) => h.netId === f.netId));
+  setNotice(symbolNotice([...older, ...held], text));
+}
+
+/** The form in which the backend reads a filter rule, or null if it has none. */
+function backendFilterRule(f: CanState["filters"][number]) {
+  switch (f.type) {
+    case "idRange":
+      return { IdRange: { min: f.idMin || 0, max: f.idMax ?? 0x7ff } };
+    case "idExact":
+      return { IdExact: f.idExact || 0 };
+    case "dlcRange":
+      return { DlcRange: { min: f.dlcMin || 0, max: f.dlcMax ?? 8 } };
+    case "direction":
+      return { Direction: { rx: f.rx || false, tx: f.tx || false } };
+    case "extendedId":
+      return { ExtendedId: f.extended || false };
+    case "remoteFrame":
+      return { RemoteFrame: f.remote || false };
+    default:
+      return null;
+  }
 }
 
 /** Drop a notice about a failure that has since been put right. */
@@ -353,6 +406,7 @@ export const useCanStore = create<CanState>((set, get) => ({
   nets: [],
   activeNetId: null,
   filters: [],
+  filterLogic: "and",
   traceMessages: [],
   monitorMessages: new Map<string, MonitorEntry>(),
   maxMessages: TRACE_WINDOW,
@@ -895,8 +949,11 @@ export const useCanStore = create<CanState>((set, get) => ({
     });
   },
 
-  attachSymbolFile: async (netId, filePath) => {
+  attachSymbolFile: async (netId, chooseFile) => {
+    // Before choosing, which can take long enough to open another project.
     const shown = shownOpen;
+    const filePath = await chooseFile();
+    if (filePath === null) return;
     const current = currentOpen;
     const turn = takeSessionTurn();
     try {
@@ -905,21 +962,20 @@ export const useCanStore = create<CanState>((set, get) => ({
       const net = get().nets.find((n) => n.id === netId);
       if (!net || shown !== shownOpen) return;
 
-      let failure: SymbolFailure | null = null;
+      const isOther = (f: SymbolFailure) => f.netId !== netId;
       try {
         await get().loadSymbolFile(netId, filePath);
       } catch (error) {
-        failure = symbolFileFailure(net, filePath, error);
-      }
-      // A newer project is waiting to replace this session.
-      if (current !== currentOpen) return;
-      if (failure) {
-        get().setNotice(symbolNotice([failure]));
+        const failure = symbolFileFailure(net, filePath, error);
+        if (current === currentOpen) get().setNotice(symbolNotice([failure]));
+        // A newer project is waiting to replace this session.
+        else heldFailures = [...heldFailures.filter(isOther), failure];
         return;
       }
-      const failures = get().notice?.symbolFailures;
-      if (failures?.some((f) => f.netId === netId)) {
-        get().setNotice(symbolNotice(failures.filter((f) => f.netId !== netId)));
+      heldFailures = heldFailures.filter(isOther);
+      const { notice } = get();
+      if (notice?.symbolFailures && !notice.symbolFailures.every(isOther)) {
+        get().setNotice(symbolNotice(notice.symbolFailures.filter(isOther), notice.lead));
       }
     } finally {
       turn.release();
@@ -1036,6 +1092,20 @@ export const useCanStore = create<CanState>((set, get) => ({
   setSelectedTransmitRow: (id) => set({ selectedTransmitRowId: id }),
 
   setFilters: (filters) => set({ filters }),
+  setFilterLogic: (filterLogic) => set({ filterLogic }),
+
+  applyFilters: () => {
+    const { nets, filters, filterLogic } = get();
+    const filter = {
+      rules: filters.map(backendFilterRule).filter((rule) => rule !== null),
+      logic: filterLogic === "and" ? "And" : "Or",
+    };
+    for (const net of nets) {
+      invoke("set_advanced_filter", { channelId: net.id, filter }).catch(() => {
+        // Net not registered in the backend yet (never connected) — fine
+      });
+    }
+  },
 
   // --- Project ---
 
@@ -1080,7 +1150,7 @@ export const useCanStore = create<CanState>((set, get) => ({
     try {
       project = await invoke<ProjectFile>("load_project", { filePath });
     } catch (error) {
-      if (opening === latestOpen) get().setNotice({ kind: "error", text: errorText(error) });
+      if (opening === latestOpen) showOpenFailure(errorText(error));
       return;
     }
     if (opening !== latestOpen) return;
@@ -1117,7 +1187,7 @@ export const useCanStore = create<CanState>((set, get) => ({
       }));
       filters = project.filters.map((f) => f.data);
     } catch (error) {
-      get().setNotice({ kind: "error", text: failure + errorText(error) });
+      showOpenFailure(failure + errorText(error));
       return;
     }
 
@@ -1131,6 +1201,8 @@ export const useCanStore = create<CanState>((set, get) => ({
       if (opening !== currentOpen) return;
       await invoke("reset_session");
       shownOpen = opening;
+      heldFailures = [];
+      const { notice } = get();
       set({
         nets,
         filters,
@@ -1145,7 +1217,12 @@ export const useCanStore = create<CanState>((set, get) => ({
         plotData: new Map(),
         playbackState: "stopped", // going offline stops playback
         // A newer open may have failed meanwhile; keep what it said.
-        ...(opening === latestOpen ? { notice: null } : {}),
+        notice:
+          opening === latestOpen
+            ? null
+            : notice?.symbolFailures
+              ? symbolNotice([], notice.lead)
+              : notice,
       });
 
       // Load symbol files (also updates the backend databases)
@@ -1164,7 +1241,8 @@ export const useCanStore = create<CanState>((set, get) => ({
       if (failures.length > 0) get().setNotice(symbolNotice(failures));
     } catch (error) {
       if (opening === currentOpen) {
-        get().setNotice({ kind: "error", text: failure + errorText(error) });
+        showOpenFailure(failure + errorText(error), heldFailures);
+        heldFailures = [];
       }
     } finally {
       turn.release();

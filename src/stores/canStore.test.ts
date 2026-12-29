@@ -65,6 +65,10 @@ function row(id: string, overrides: Partial<TransmitRow> = {}): TransmitRow {
 const running = (id: string, jobId: string, overrides: Partial<TransmitRow> = {}) =>
   row(id, { paused: false, backendJobId: jobId, ...overrides });
 
+/** Attaches a file that is chosen at once. */
+const attach = (netId: string, filePath: string) =>
+  store().attachSymbolFile(netId, async () => filePath);
+
 /** Lets everything that isn't held run as far as it can. */
 const settle = () => new Promise((resolve) => setTimeout(resolve));
 
@@ -490,7 +494,7 @@ test("a symbol file that can't be attached shows a notice and keeps the net", as
   useCanStore.setState({ nets: [net("a")] });
   const before = store().nets;
   answer({ load_dbc: new Error("line 3") });
-  await store().attachSymbolFile("a", "C:\\cans\\a.sym");
+  await attach("a", "C:\\cans\\a.sym");
   expect(store().nets).toBe(before);
   expect(store().notice).toMatchObject({
     kind: "error",
@@ -526,19 +530,19 @@ test("attaching a symbol file clears only that net's earlier failure", async () 
   await store().loadProject("/good.bootcan");
   answer({ get_message_names: {} });
 
-  await store().attachSymbolFile("n1", "/other.sym");
+  await attach("n1", "/other.sym");
   expect(store().notice).toMatchObject({
     kind: "error",
     text: "Couldn't load symbol file n2.dbc for n2: no such file",
   });
-  await store().attachSymbolFile("n1", "/other.sym");
+  await attach("n1", "/other.sym");
   expect(store().notice?.text).toContain("n2.dbc");
-  await store().attachSymbolFile("n2", "/other.dbc");
+  await attach("n2", "/other.dbc");
   expect(store().notice).toBeNull();
 
   const unrelated = { kind: "error" as const, text: "Couldn't save the project: disk full" };
   store().setNotice(unrelated);
-  await store().attachSymbolFile("n1", "/other.sym");
+  await attach("n1", "/other.sym");
   expect(store().notice).toEqual(unrelated);
 });
 
@@ -676,7 +680,7 @@ test.each([
 ])("a project waits for an attach in %s that %s, then replaces it", async (step, _, reply) => {
   useCanStore.setState({ nets: [net("n1", "disconnected")] });
   const backend = openByHand();
-  const attaching = store().attachSymbolFile("n1", "/old.sym");
+  const attaching = attach("n1", "/old.sym");
   await settle();
   if (step === "get_message_names") await backend.reply("load_dbc /old.sym");
   const opens = [store().loadProject("/b")];
@@ -699,7 +703,7 @@ test("an attach asked for while a project replaces the session does nothing", as
   const backend = openByHand();
   const opens = [store().loadProject("/b")];
   await backend.reply("load_project /b", projectB);
-  const attaching = store().attachSymbolFile("n1", "/old.sym");
+  const attaching = attach("n1", "/old.sym");
   await settle();
   expect(backend.waiting()).toEqual(["reset_session"]);
   await finishB(backend, opens);
@@ -713,7 +717,7 @@ test("an attach goes on if the project that made it wait can't replace the sessi
   const backend = openByHand();
   const opening = store().loadProject("/b");
   await backend.reply("load_project /b", projectB);
-  const attaching = store().attachSymbolFile("n1", "/old.sym");
+  const attaching = attach("n1", "/old.sym");
   await backend.reply("reset_session", new Error("busy"));
   await opening;
   await backend.reply("load_dbc /old.sym");
@@ -728,7 +732,7 @@ test("an attach to a new project's net waits for that project's own symbols", as
   const opens = [store().loadProject("/b")];
   await backend.reply("load_project /b", projectB);
   await backend.reply("reset_session");
-  const attaching = store().attachSymbolFile("n1", "/mine.sym");
+  const attaching = attach("n1", "/mine.sym");
   await settle();
   expect(backend.waiting()).toEqual(["load_dbc /b1.sym"]);
   await backend.reply("load_dbc /b1.sym");
@@ -744,7 +748,7 @@ test("an attach to a new project's net waits for that project's own symbols", as
 test("a failed attach keeps the notice of a newer project that can't be read", async () => {
   useCanStore.setState({ nets: [net("n1", "disconnected")] });
   const backend = openByHand();
-  const attaching = store().attachSymbolFile("n1", "/old.sym");
+  const attaching = attach("n1", "/old.sym");
   await settle();
   const opens = [store().loadProject("/b")];
   await backend.reply("load_project /b", projectB);
@@ -755,6 +759,117 @@ test("a failed attach keeps the notice of a newer project that can't be read", a
   expect(store().notice?.text).toBe(TOO_NEW);
   store().setNotice(null);
   await finishB(backend, opens);
+});
+
+test("a file chosen after another project was opened is not attached to it", async () => {
+  useCanStore.setState({ nets: [net("n1", "disconnected")] });
+  const backend = openByHand();
+  let choose!: (filePath: string) => void;
+  const attaching = store().attachSymbolFile("n1", () => new Promise((r) => (choose = r)));
+  await settle();
+  const opens = [store().loadProject("/b")];
+  await backend.reply("load_project /b", projectB);
+  await finishB(backend, opens);
+
+  choose("/old.sym");
+  await attaching;
+  expect(backend.waiting()).toEqual([]);
+  expect(store().nets[0].symbolFilePath).toBe("/b1.sym");
+  expect(store().notice).toBeNull();
+});
+
+test("choosing no file changes nothing", async () => {
+  useCanStore.setState({ nets: [net("a")] });
+  await store().attachSymbolFile("a", async () => null);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+test("a failed attach is reported if the project waiting for it can't replace the session", async () => {
+  useCanStore.setState({ nets: [net("n1", "disconnected"), net("n2", "disconnected")] });
+  const backend = openByHand();
+  const attaching = attach("n1", "/old.sym");
+  await settle();
+  const opening = store().loadProject("/b");
+  await backend.reply("load_project /b", projectB);
+  await backend.reply("load_dbc /old.sym", new Error("line 3"));
+  await attaching;
+  await backend.reply("reset_session", new Error("busy"));
+  await opening;
+  const openError = "Couldn't open the project: busy";
+  expect(store().notice).toMatchObject({
+    kind: "error",
+    text: `${openError}\nCouldn't load symbol file old.sym for n1: line 3`,
+  });
+
+  // Putting the symbols right says nothing about the project.
+  answer({ get_message_names: {} });
+  await attach("n1", "/good.sym");
+  expect(store().notice).toEqual({ kind: "error", text: openError });
+});
+
+test("a failed attach stays reported when a project can't be read afterwards", async () => {
+  useCanStore.setState({ nets: [net("n1", "disconnected")] });
+  answer({ load_dbc: new Error("line 3"), load_project: new Error(TOO_NEW) });
+  await attach("n1", "/old.sym");
+  await store().loadProject("/c");
+  expect(store().notice?.text).toBe(
+    `${TOO_NEW}\nCouldn't load symbol file old.sym for n1: line 3`
+  );
+});
+
+test("a replaced session's symbol failures go, and a newer project's failure stays", async () => {
+  useCanStore.setState({ nets: [net("n1", "disconnected")] });
+  const backend = openByHand();
+  const attaching = attach("n1", "/old.sym");
+  await settle();
+  await backend.reply("load_dbc /old.sym", new Error("line 3"));
+  await attaching;
+  const opens = [store().loadProject("/b")];
+  await backend.reply("load_project /b", projectB);
+  opens.push(store().loadProject("/c"));
+  await backend.reply("load_project /c", new Error(TOO_NEW));
+  expect(store().notice?.text).toContain("old.sym");
+  await backend.reply("reset_session");
+  expect(store().notice).toEqual({ kind: "error", text: TOO_NEW });
+  store().setNotice(null);
+  await backend.reply("load_dbc /b1.sym");
+  await backend.reply("get_message_names n1", {});
+  await Promise.all(opens);
+});
+
+// --- Filters ---
+
+test("filters reach every net with the chosen AND or OR", async () => {
+  useCanStore.setState({ nets: [net("a"), net("b", "disconnected")] });
+  store().setFilters([
+    { type: "idExact", idExact: 5 },
+    { type: "direction", rx: true },
+  ]);
+  const rules = [{ IdExact: 5 }, { Direction: { rx: true, tx: false } }];
+  const sent = (logic: string) =>
+    ["a", "b"].map((channelId) => [
+      "set_advanced_filter",
+      { channelId, filter: { rules, logic } },
+    ]);
+
+  store().applyFilters();
+  expect(invoke.mock.calls).toEqual(sent("And"));
+
+  invoke.mockClear();
+  store().setFilterLogic("or");
+  // Another tab or the setup screen doesn't forget it.
+  store().setViewTab("plot");
+  store().setViewTab("monitor");
+  store().applyFilters();
+  expect(invoke.mock.calls).toEqual(sent("Or"));
+});
+
+test("a net the backend doesn't know yet doesn't make applying filters fail", async () => {
+  useCanStore.setState({ nets: [net("a", "disconnected")] });
+  answer({ set_advanced_filter: new Error("Channel a not found") });
+  store().applyFilters();
+  await settle();
+  expect(store().notice).toBeNull();
 });
 
 test("addNet takes a device and bitrate, and never connects", () => {
