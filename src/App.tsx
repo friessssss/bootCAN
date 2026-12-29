@@ -1,9 +1,9 @@
 import { useEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useCanStore } from "./stores/canStore";
+import { keepFiltersApplied } from "./stores/filterSync";
 import { useSetupStore } from "./stores/setupStore";
 import { useUpdateStore } from "./stores/updateStore";
-import { useApplyFilters } from "./hooks/useApplyFilters";
 import { MonitorWindow } from "./components/MonitorWindow";
 import { PlotPanel } from "./components/PlotPanel";
 import { CHECK_SETUP_ID, Toolbar } from "./components/Toolbar";
@@ -26,7 +26,7 @@ function App() {
     checkOnLaunch();
     checkForUpdate();
   }, [initializeBackend, checkOnLaunch, checkForUpdate]);
-  useApplyFilters();
+  useEffect(() => keepFiltersApplied(), []);
 
   // Leaving setup brings the keyboard back to the button that opens it.
   const shownScreen = useRef(screen);
