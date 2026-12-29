@@ -867,6 +867,23 @@ mod tests {
         assert_eq!(status.install_action, InstallAction::Download);
     }
 
+    /// Before: from the report of a real PC, 2026-12-29
+    #[tokio::test]
+    async fn installs_on_a_pc_without_the_driver() {
+        let pc = FakePc {
+            traces: Mutex::new(traces(&[], false)),
+            traces_after: traces(&[("PEAK-Drivers 5.1.6", "5.1.6.1223")], true),
+            ..FakePc::new(InstallOutcome::Done)
+        };
+        let before = pc.status();
+        assert_eq!(before.driver.state, DriverState::Missing);
+        assert_eq!(before.install_action, InstallAction::Download);
+
+        let (result, pc, _) = pc.install(&peak_server().await).await;
+        assert_eq!(result.unwrap().result, InstallResult::Installed);
+        assert_eq!(pc.status().driver.version.as_deref(), Some("5.1.6"));
+    }
+
     #[tokio::test]
     async fn updates_an_old_driver() {
         let new = traces(&[("PEAK-Drivers 5.1.6", "5.1.6.1223")], true);
