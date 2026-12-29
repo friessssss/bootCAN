@@ -279,7 +279,7 @@ function NetCard({
       </div>
 
       {deviceUnplugged && (
-        <p className="text-xxs text-can-accent-amber">Device unplugged — reconnect it to go online.</p>
+        <p className="text-xxs text-can-accent-amber">Adapter unplugged. Plug it in, then click Connect.</p>
       )}
 
       {/* Symbol file */}
@@ -287,10 +287,11 @@ function NetCard({
         {net.symbolFilePath ? (
           <>
             <span
-              className="truncate text-can-accent-cyan"
+              className={`truncate ${net.symbolsMissing ? "text-can-accent-amber" : "text-can-accent-cyan"}`}
               title={net.symbolFilePath}
             >
-              {net.symbolFilePath.split("/").pop()}
+              {net.symbolFilePath.split(/[\\/]/).pop()}
+              {net.symbolsMissing && " (not loaded)"}
             </span>
             <button
               onClick={(e) => {

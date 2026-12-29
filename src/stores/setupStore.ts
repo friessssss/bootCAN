@@ -421,7 +421,7 @@ function installNotice(
     };
   }
   if (installState.step === "ended" && installState.outcome.result === "installed") {
-    const failure = { kind: "error", action: "checkSetup" } as const;
+    const failure = { kind: "error", action: "checkSetup", appWide: true } as const;
     if ("error" in recheck) {
       return { ...failure, text: `Couldn't check whether the new driver works: ${recheck.error}` };
     }
@@ -439,6 +439,7 @@ function installNotice(
     kind: "error",
     text: `The driver was not installed.${reason ? ` ${reason}` : ""}`,
     action: "checkSetup",
+    appWide: true,
   };
 }
 
@@ -466,6 +467,7 @@ export const useSetupStore = create<SetupState>((set, get) => ({
           kind: "error",
           text: "The driver for your CAN adapter has stopped working.",
           action: "checkSetup",
+          appWide: true,
         });
       }
       set({ screen: status.showOnLaunch ? "setup" : "main" });
@@ -474,6 +476,7 @@ export const useSetupStore = create<SetupState>((set, get) => ({
         kind: "error",
         text: `Couldn't check whether the CAN driver works: ${errorText(error)}`,
         action: "checkSetup",
+        appWide: true,
       });
       set({ screen: "main" });
     } finally {

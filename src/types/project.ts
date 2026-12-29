@@ -37,5 +37,7 @@ export interface ProjectFile {
   version: string;
   nets: ProjectNet[];
   filters: ProjectFilter[];
+  /** Whether a message must match all rules or any. Null in older files. */
+  filterLogic?: "and" | "or" | null;
   transmitRows: ProjectTransmitRow[];
 }

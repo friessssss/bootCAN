@@ -35,10 +35,12 @@ export interface Notice {
   text: string;
   /** The parts of `text` about symbol files, so each can be cleared alone. */
   symbolFailures?: SymbolFailure[];
-  /** What `text` says before those parts. */
-  lead?: string;
+  /** What the notice was before something was added to its text. */
+  lead?: Notice;
   /** Adds a button that opens the setup screen. */
   action?: "checkSetup";
+  /** About bootCAN or this computer, so opening a project doesn't clear it. */
+  appWide?: boolean;
 }
 
 interface SymbolFailure {
@@ -289,15 +291,22 @@ function symbolFileFailure(net: Net, filePath: string, error: unknown): SymbolFa
   };
 }
 
-function symbolNotice(symbolFailures: SymbolFailure[], lead?: string): Notice | null {
-  if (symbolFailures.length === 0) return lead ? { kind: "error", text: lead } : null;
-  const texts = symbolFailures.map((f) => f.text);
-  return {
-    kind: "error",
-    text: (lead ? [lead, ...texts] : texts).join("\n"),
-    symbolFailures,
-    lead,
-  };
+/** `lead` with an error added below it, or a notice of its own. */
+function addError(lead: Notice | null | undefined, text: string): Notice {
+  return lead
+    ? { ...lead, kind: "error", text: `${lead.text}\n${text}`, lead }
+    : { kind: "error", text };
+}
+
+function symbolNotice(symbolFailures: SymbolFailure[], lead?: Notice | null): Notice | null {
+  if (symbolFailures.length === 0) return lead ?? null;
+  return { ...addError(lead, symbolFailures.map((f) => f.text).join("\n")), symbolFailures };
+}
+
+/** The part of the notice that is not about the project. */
+function appWidePart(notice: Notice | null): Notice | null {
+  while (notice?.lead?.appWide) notice = notice.lead;
+  return notice?.appWide ? notice : null;
 }
 
 /**
@@ -308,7 +317,7 @@ function showOpenFailure(text: string, held: SymbolFailure[] = []) {
   const { notice, setNotice } = useCanStore.getState();
   const shown = notice?.symbolFailures ?? [];
   const older = shown.filter((f) => !held.some((h) => h.netId === f.netId));
-  setNotice(symbolNotice([...older, ...held], text));
+  setNotice(symbolNotice([...older, ...held], addError(appWidePart(notice), text)));
 }
 
 /** The form in which the backend reads a filter rule, or null if it has none. */
@@ -370,6 +379,7 @@ async function startRowJob(id: string) {
     console.warn("Cannot start cyclic transmit: net not connected");
     return;
   }
+  const failure = `Couldn't start ${row.name}: `;
 
   const request = { frame: rowToFramePayload(row), intervalMs: row.cycleMs };
   startingRowIds.add(id);
@@ -392,8 +402,10 @@ async function startRowJob(id: string) {
         r.id === id ? { ...r, paused: false, backendJobId: jobId } : r
       ),
     }));
+    dropNotice(failure);
   } catch (e) {
     console.error("Failed to start periodic transmit:", e);
+    useCanStore.getState().setNotice({ kind: "error", text: failure + errorText(e) });
   } finally {
     startingRowIds.delete(id);
     if (startingRowIds.size === 0) endedJobIds.clear();
@@ -491,10 +503,13 @@ export const useCanStore = create<CanState>((set, get) => ({
         (event) => {
           const { channelId, error } = event.payload;
           console.warn(`Net ${channelId} failed: ${error}`);
+          const net = get().nets.find((n) => n.id === channelId);
+          if (!net) return;
           set((s) => ({
             nets: s.nets.map((n) =>
               n.id === channelId ? { ...n, connectionStatus: "error" } : n
             ),
+            notice: { kind: "error", text: `${net.name} was disconnected: ${error}` },
           }));
         }
       );
@@ -701,6 +716,7 @@ export const useCanStore = create<CanState>((set, get) => ({
       cleanupCanStore(); // Allow retry on error
       get().setNotice({
         kind: "error",
+        appWide: true,
         text: `bootCAN couldn't start properly. Close it and open it again. ${errorText(error)}`,
       });
     }
@@ -974,10 +990,15 @@ export const useCanStore = create<CanState>((set, get) => ({
   },
 
   disconnectNet: async (id: string) => {
+    const name = get().nets.find((n) => n.id === id)?.name ?? "the net";
     try {
       await invoke("disconnect_channel", { channelId: id });
     } catch (error) {
       console.error("Failed to disconnect net:", error);
+      get().setNotice({
+        kind: "error",
+        text: `Couldn't disconnect ${name} cleanly: ${errorText(error)}`,
+      });
     }
     set((s) => ({
       nets: s.nets.map((n) => (n.id === id ? { ...n, connectionStatus: "disconnected" } : n)),
@@ -998,7 +1019,9 @@ export const useCanStore = create<CanState>((set, get) => ({
       newNames.set(netId, nameMap);
       return {
         messageNames: newNames,
-        nets: s.nets.map((n) => (n.id === netId ? { ...n, symbolFilePath: filePath } : n)),
+        nets: s.nets.map((n) =>
+          n.id === netId ? { ...n, symbolFilePath: filePath, symbolsMissing: undefined } : n
+        ),
       };
     });
   },
@@ -1021,7 +1044,9 @@ export const useCanStore = create<CanState>((set, get) => ({
         await get().loadSymbolFile(netId, filePath);
       } catch (error) {
         const failure = symbolFileFailure(net, filePath, error);
-        if (current === currentOpen) get().setNotice(symbolNotice([failure]));
+        if (current === currentOpen) {
+          get().setNotice(symbolNotice([failure], appWidePart(get().notice)));
+        }
         // A newer project is waiting to replace this session.
         else heldFailures = [...heldFailures.filter(isOther), failure];
         return;
@@ -1042,7 +1067,9 @@ export const useCanStore = create<CanState>((set, get) => ({
       newNames.delete(netId);
       return {
         messageNames: newNames,
-        nets: s.nets.map((n) => (n.id === netId ? { ...n, symbolFilePath: null } : n)),
+        nets: s.nets.map((n) =>
+          n.id === netId ? { ...n, symbolFilePath: null, symbolsMissing: undefined } : n
+        ),
       };
     }),
 
@@ -1129,6 +1156,7 @@ export const useCanStore = create<CanState>((set, get) => ({
     if (!row) return;
     const net = get().nets.find((n) => n.id === row.netId);
     if (!net || net.connectionStatus !== "connected") return;
+    const failure = `Couldn't send ${row.name}: `;
     try {
       await invoke("send_message", { frame: rowToFramePayload(row) });
       set((s) => ({
@@ -1138,8 +1166,10 @@ export const useCanStore = create<CanState>((set, get) => ({
             : r
         ),
       }));
+      dropNotice(failure);
     } catch (e) {
       console.error("Failed to send frame:", e);
+      get().setNotice({ kind: "error", text: failure + errorText(e) });
     }
   },
 
@@ -1190,7 +1220,8 @@ export const useCanStore = create<CanState>((set, get) => ({
 
     const failure = "Couldn't save the project: ";
     try {
-      await invoke("save_project", { filePath, nets, filters, transmitRows });
+      const { filterLogic } = state;
+      await invoke("save_project", { filePath, nets, filters, filterLogic, transmitRows });
       dropNotice(failure);
     } catch (error) {
       get().setNotice({ kind: "error", text: failure + errorText(error) });
@@ -1260,6 +1291,7 @@ export const useCanStore = create<CanState>((set, get) => ({
       set({
         nets,
         filters,
+        filterLogic: project.filterLogic ?? "and",
         transmitRows,
         activeNetId: nets.length > 0 ? nets[0].id : null,
         selectedTransmitRowId: null,
@@ -1273,7 +1305,7 @@ export const useCanStore = create<CanState>((set, get) => ({
         // A newer open may have failed meanwhile; keep what it said.
         notice:
           opening === latestOpen
-            ? null
+            ? appWidePart(notice)
             : notice?.symbolFailures
               ? symbolNotice([], notice.lead)
               : notice,
@@ -1288,11 +1320,25 @@ export const useCanStore = create<CanState>((set, get) => ({
           await get().loadSymbolFile(net.id, net.symbolFilePath);
         } catch (error) {
           failures.push(symbolFileFailure(net, net.symbolFilePath, error));
-          get().removeSymbolFile(net.id);
+          set((s) => ({
+            nets: s.nets.map((n) => (n.id === net.id ? { ...n, symbolsMissing: true } : n)),
+          }));
         }
       }
       if (opening !== currentOpen) return;
-      if (failures.length > 0) get().setNotice(symbolNotice(failures));
+      // Older versions didn't save it, and a wrong guess hides messages.
+      if (!project.filterLogic && filters.length > 1) {
+        const lead = appWidePart(get().notice);
+        const text =
+          "This project doesn't say how its filters work together. Check whether messages must match all rules or any of them.";
+        get().setNotice(lead ? { ...lead, text: `${lead.text}\n${text}`, lead } : { kind: "info", text });
+      }
+      if (failures.length > 0) {
+        get().setNotice(symbolNotice(
+            failures,
+            opening === latestOpen ? get().notice : appWidePart(get().notice)
+          ));
+      }
     } catch (error) {
       if (opening === currentOpen) {
         showOpenFailure(failure + errorText(error), heldFailures);

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useMemo } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
-import { useCanStore, CanFrame } from "../stores/canStore";
+import { errorText, useCanStore, CanFrame } from "../stores/canStore";
 import { SignalSelector } from "./SignalSelector";
 import { PauseIcon, PlayIcon, TrashIcon, XMarkIcon, FolderOpenIcon } from "./icons";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -38,10 +38,11 @@ export function PlotPanel() {
     loadTrace,
     playbackState,
     loadedTraceFile,
+    setNotice,
   } = useCanStore();
 
   const symbolNetIds = useMemo(
-    () => new Set(nets.filter((n) => n.symbolFilePath).map((n) => n.id)),
+    () => new Set(nets.filter((n) => n.symbolFilePath && !n.symbolsMissing).map((n) => n.id)),
     [nets]
   );
 
@@ -53,6 +54,9 @@ export function PlotPanel() {
   const [isLoadingFile, setIsLoadingFile] = useState(false);
   const [fileLoadProgress, setFileLoadProgress] = useState(0);
   const traceStartTimeRef = useRef<number | null>(null); // Track trace start time for relative display
+
+  const showImportError = (error: unknown) =>
+    setNotice({ kind: "error", text: `Couldn't import the trace: ${errorText(error)}` });
 
   const handleImportTrace = async () => {
     try {
@@ -278,6 +282,7 @@ export function PlotPanel() {
             }
           } catch (error) {
             console.error("Error during signal decoding:", error);
+            showImportError(error);
           } finally {
             setIsLoadingTrace(false);
             setLoadingProgress({ current: 0, total: 0 });
@@ -286,12 +291,14 @@ export function PlotPanel() {
         // Don't auto-start playback - we've already loaded all the data
         // Playback would cause real-time updates which is slow for large traces
         } catch (error) {
+          setIsLoadingFile(false);
           console.error("Failed to load trace file:", error);
-          alert(`Failed to load trace file: ${error}`);
+          showImportError(error);
         }
       }
     } catch (error) {
       console.error("Failed to import trace:", error);
+      showImportError(error);
     }
   };
 

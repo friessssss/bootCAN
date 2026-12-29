@@ -510,10 +510,116 @@ test("the old session stays until the backend is offline", async () => {
 test("a project opens without the symbol files that fail, and names each one", async () => {
   answer({ load_project: projectFile(), load_dbc: new Error("no such file") });
   await store().loadProject("/good.bootcan");
-  expect(store().nets.map((n) => n.symbolFilePath)).toEqual([null, null]);
+  expect(store().nets.map((n) => n.symbolsMissing)).toEqual([true, true]);
   expect(store().notice?.kind).toBe("error");
   expect(store().notice?.text).toContain("n1.sym for n1: no such file");
   expect(store().notice?.text).toContain("n2.dbc for n2: no such file");
+
+  // Saving keeps the files in the project, for example for another computer.
+  await store().saveProject("/good.bootcan");
+  const [[, saved]] = callsTo("save_project");
+  expect((saved!.nets as ProjectNet[]).map((n) => n.symbolFilePath)).toEqual([
+    "/n1.sym",
+    "/n2.dbc",
+  ]);
+});
+
+test("a missing symbol file can be found or detached", async () => {
+  useCanStore.setState({
+    nets: ["a", "b"].map((id) => ({ ...net(id), symbolFilePath: "/old.sym", symbolsMissing: true })),
+  });
+  answer({ get_message_names: {} });
+  await attach("a", "/new.sym");
+  store().removeSymbolFile("b");
+  expect(store().nets.map((n) => [n.symbolFilePath, !!n.symbolsMissing])).toEqual([
+    ["/new.sym", false],
+    [null, false],
+  ]);
+});
+
+const TWO_RULES = [
+  { data: { type: "idExact", idExact: 5 } },
+  { data: { type: "idExact", idExact: 6 } },
+];
+
+test("a project keeps how its filters work together", async () => {
+  store().setFilterLogic("or");
+  await store().saveProject("/p.bootcan");
+  expect(callsTo("save_project")[0][1]).toMatchObject({ filterLogic: "or" });
+
+  store().setFilterLogic("and");
+  answer({ load_project: projectFile({ nets: [], filters: TWO_RULES, filterLogic: "or" }) });
+  await store().loadProject("/p.bootcan");
+  expect(store().filterLogic).toBe("or");
+  expect(store().notice).toBeNull();
+});
+
+test("a project from before that starts with all rules, and says so if it matters", async () => {
+  store().setFilterLogic("or");
+  answer({ load_project: projectFile({ nets: [], filterLogic: null }) });
+  await store().loadProject("/one.bootcan");
+  expect(store().filterLogic).toBe("and");
+  expect(store().notice).toBeNull();
+
+  answer({ load_project: projectFile({ nets: [], filters: TWO_RULES, filterLogic: null }) });
+  await store().loadProject("/two.bootcan");
+  expect(store().notice).toMatchObject({ kind: "info" });
+  expect(store().notice!.text).toContain("all rules or any of them");
+});
+
+test("opening a project keeps a notice about the driver, below any new one", async () => {
+  const driver = {
+    kind: "error",
+    text: "The driver has stopped.",
+    action: "checkSetup",
+    appWide: true,
+  } as const;
+  store().setNotice(driver);
+  answer({ load_project: new Error(TOO_NEW) });
+  await store().loadProject("/new.bootcan");
+  expect(store().notice).toMatchObject({ action: "checkSetup" });
+  expect(store().notice!.text).toBe(`The driver has stopped.\n${TOO_NEW}`);
+
+  answer({ load_project: projectFile(), load_dbc: new Error("no such file") });
+  await store().loadProject("/good.bootcan");
+  expect(store().notice).toMatchObject({ action: "checkSetup" });
+  expect(store().notice!.text).toContain("The driver has stopped.\nCouldn't load symbol file");
+  expect(store().notice!.text).not.toContain(TOO_NEW);
+
+  answer({ load_project: projectFile({ nets: [] }) });
+  await store().loadProject("/empty.bootcan");
+  expect(store().notice).toEqual(driver);
+});
+
+test.each<[string, string, () => Promise<unknown>]>([
+  ["sending once", "send_message", () => store().sendTransmitRowOnce("r1")],
+  ["starting a cyclic message", "start_periodic_transmit", () => store().toggleTransmitRowPaused("r1")],
+  ["disconnecting", "disconnect_channel", () => store().disconnectNet("a")],
+])("a failure of %s is shown", async (_, command, act) => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  useCanStore.setState({ nets: [net("a")], transmitRows: [row("r1")] });
+  answer({ [command]: new Error("the queue is full") });
+  await act();
+  expect(store().notice).toMatchObject({ kind: "error" });
+  expect(store().notice!.text).toContain("the queue is full");
+  log.mockRestore();
+});
+
+test("a send that works removes the notice about the last one", async () => {
+  useCanStore.setState({ nets: [net("a")], transmitRows: [row("r1")] });
+  store().setNotice({ kind: "error", text: "Couldn't send r1: the queue is full" });
+  await store().sendTransmitRowOnce("r1");
+  expect(store().notice).toBeNull();
+});
+
+test("a lost adapter is shown with the reason", async () => {
+  const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+  await store().initializeBackend();
+  useCanStore.setState({ nets: [net("a")] });
+  listeners.get("channel-error")!({ payload: { channelId: "a", error: "device lost" } });
+  expect(store().nets[0].connectionStatus).toBe("error");
+  expect(store().notice).toMatchObject({ kind: "error", text: "a was disconnected: device lost" });
+  log.mockRestore();
 });
 
 test("a failed save shows a notice that the next good save removes", async () => {

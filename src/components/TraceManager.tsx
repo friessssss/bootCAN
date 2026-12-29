@@ -1,4 +1,4 @@
-import { useCanStore } from "../stores/canStore";
+import { errorText, useCanStore } from "../stores/canStore";
 import { open } from "@tauri-apps/plugin-dialog";
 import { PlayIcon, PauseIcon, StopIcon, FolderOpenIcon } from "./icons";
 
@@ -15,6 +15,7 @@ export function TraceManager() {
     pausePlayback,
     resumePlayback,
     setPlaybackSpeed,
+    setNotice,
   } = useCanStore();
 
   const handleLoadTrace = async () => {
@@ -34,6 +35,7 @@ export function TraceManager() {
       }
     } catch (error) {
       console.error("Failed to load trace:", error);
+      setNotice({ kind: "error", text: `Couldn't load the trace: ${errorText(error)}` });
     }
   };
 
@@ -43,6 +45,7 @@ export function TraceManager() {
       else await startPlayback();
     } catch (error) {
       console.error("Failed to start playback:", error);
+      setNotice({ kind: "error", text: `Couldn't play the trace: ${errorText(error)}` });
     }
   };
 
@@ -100,7 +103,7 @@ export function TraceManager() {
             className="text-xxs text-can-text-muted truncate max-w-48 ml-auto"
             title={loadedTraceFile}
           >
-            {loadedTraceFile.split("/").pop()} · {playbackFrameCount.toLocaleString()} frames
+            {loadedTraceFile.split(/[\\/]/).pop()} · {playbackFrameCount.toLocaleString()} frames
           </span>
         </>
       )}

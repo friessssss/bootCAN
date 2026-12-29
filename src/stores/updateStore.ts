@@ -150,7 +150,11 @@ async function reportUnfinishedUpdate() {
     const text = await invoke<string | null>("take_update_notice");
     if (!text) return;
     const { notice, setNotice } = useCanStore.getState();
-    setNotice(notice ? { ...notice, text: `${notice.text}\n${text}` } : { kind: "error", text });
+    setNotice(
+      notice
+        ? { ...notice, text: `${notice.text}\n${text}`, appWide: true }
+        : { kind: "error", text, appWide: true }
+    );
   } catch (error) {
     console.error("Failed to ask about the last update:", error);
   }

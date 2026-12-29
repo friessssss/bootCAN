@@ -6,7 +6,8 @@ use crate::core::dbc::{DbcParser, DecodedSignal, SymParser};
 use crate::core::filter::FilterSet;
 use crate::core::message::{CanFrame, FramePayload};
 use crate::core::project::{
-    parse_project, ProjectFile, ProjectFilter, ProjectNet, ProjectTransmitRow, PROJECT_VERSION,
+    parse_project, FilterLogic, ProjectFile, ProjectFilter, ProjectNet, ProjectTransmitRow,
+    PROJECT_VERSION,
 };
 use crate::core::session::{self, EventEmitter};
 use crate::core::trace_buffer::{TraceStatus, TraceWindow, TRACE_UI_WINDOW};
@@ -733,12 +734,14 @@ pub async fn save_project(
     file_path: String,
     nets: Vec<ProjectNet>,
     filters: Vec<ProjectFilter>,
+    filter_logic: Option<FilterLogic>,
     transmit_rows: Vec<ProjectTransmitRow>,
 ) -> Result<(), String> {
     let project = ProjectFile {
         version: PROJECT_VERSION.to_string(),
         nets,
         filters,
+        filter_logic,
         transmit_rows,
     };
 

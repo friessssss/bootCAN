@@ -241,7 +241,10 @@ describe("store", () => {
     test("an update that didn't finish is reported, next to a driver problem", async () => {
       answers.take_update_notice = "The update to 0.4.1 didn't finish.";
       await store().checkOnLaunch();
-      expect(can().notice).toEqual({ kind: "error", text: "The update to 0.4.1 didn't finish." });
+      expect(can().notice).toMatchObject({
+        kind: "error",
+        text: "The update to 0.4.1 didn't finish.",
+      });
 
       useUpdateStore.setState(initial, true);
       can().setNotice({ kind: "error", text: "The driver has stopped.", action: "checkSetup" });
@@ -250,6 +253,7 @@ describe("store", () => {
         kind: "error",
         text: "The driver has stopped.\nThe update to 0.4.1 didn't finish.",
         action: "checkSetup",
+        appWide: true,
       });
     });
 

@@ -58,6 +58,11 @@ export interface Net {
   bitrate: number;
   assignedDeviceId: string | null;
   symbolFilePath: string | null;
+  /**
+   * The project names a symbol file that could not be loaded. Its path is kept,
+   * so that saving the project doesn't lose it.
+   */
+  symbolsMissing?: boolean;
   comment?: string;
   connectionStatus: ConnectionStatus;
 }

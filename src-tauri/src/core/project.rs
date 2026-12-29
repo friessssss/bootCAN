@@ -29,6 +29,14 @@ pub struct ProjectFilter {
     pub data: serde_json::Value,
 }
 
+/// Whether a message must match all filter rules or any of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FilterLogic {
+    And,
+    Or,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectTransmitRow {
@@ -54,6 +62,9 @@ pub struct ProjectFile {
     pub version: String,
     pub nets: Vec<ProjectNet>,
     pub filters: Vec<ProjectFilter>,
+    /// Files from before bootCAN 0.4 don't have it, and those versions ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_logic: Option<FilterLogic>,
     pub transmit_rows: Vec<ProjectTransmitRow>,
 }
 
@@ -104,6 +115,7 @@ fn migrate_project_v1(v1: ProjectFileV1) -> ProjectFile {
             })
             .collect(),
         filters: v1.filters,
+        filter_logic: None,
         transmit_rows: v1
             .transmit_jobs
             .into_iter()
@@ -170,6 +182,7 @@ mod tests {
                 "comment": "bench"
             }],
             "filters": [{ "data": { "type": "idRange", "idMin": 1, "idMax": 2 } }],
+            "filterLogic": "or",
             "transmitRows": [{
                 "id": "row_1",
                 "name": "Heartbeat",
@@ -185,6 +198,14 @@ mod tests {
             }]
         });
         let project = parse_project(&file.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(project).unwrap(), file);
+    }
+
+    #[test]
+    fn filter_logic_is_optional() {
+        let file = json!({ "version": "2.0", "nets": [], "filters": [], "transmitRows": [] });
+        let project = parse_project(&file.to_string()).unwrap();
+        assert_eq!(project.filter_logic, None);
         assert_eq!(serde_json::to_value(project).unwrap(), file);
     }
 
