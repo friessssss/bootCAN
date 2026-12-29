@@ -156,11 +156,40 @@ fn spawn_hotplug_watcher(app: tauri::AppHandle) {
     });
 }
 
+/// The page holds the nets and the switches of the cyclic messages. When it
+/// goes away, nothing may go on sending that no page shows. The next page also
+/// goes offline and waits for that before it connects anything.
+fn go_offline_without_page<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
+    use tauri::Manager;
+
+    let app = webview.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>().inner().clone();
+        drop(core::session::go_offline(&state, &emitter(app)).await);
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::init();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default().on_page_load(|webview, page| {
+        // Also for the first page, where there is nothing to stop yet.
+        if page.event() == tauri::webview::PageLoadEvent::Started {
+            go_offline_without_page(webview);
+        }
+    });
+    // The page crashed. Without a handler of its own, Tauri only reloads it.
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        log::error!("The page ended unexpectedly");
+        go_offline_without_page(webview);
+        if let Err(e) = webview.reload() {
+            log::error!("Failed to reload the page: {}", e);
+        }
+    });
+
+    builder
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())

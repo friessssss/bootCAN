@@ -117,13 +117,66 @@ test("cleanup releases the listeners and allows a new start", async () => {
   expect(listeners.has("periodic-jobs-ended")).toBe(true);
 });
 
-test.each(["get_interfaces", "a listener"])(
+/** A backend that still runs what an earlier page left behind. */
+function leftoverBackend() {
+  const left = { jobs: ["job1"], connected: ["a"] };
+  invoke.mockImplementation(async (name) => {
+    if (name === "go_offline") Object.assign(left, { jobs: [], connected: [] });
+    if (name === "get_interfaces") return [];
+    if (name === "get_trace_window")
+      return { recording: true, frameCount: 7, truncated: false, epoch: 3, frames: [] };
+  });
+  return left;
+}
+
+test("a new page first stops what an earlier page left running", async () => {
+  const left = leftoverBackend();
+  await store().initializeBackend();
+  expect(invoke.mock.calls[0]).toEqual(["go_offline"]);
+  expect(left).toEqual({ jobs: [], connected: [] });
+});
+
+test("a new page shows a recording that is still running", async () => {
+  leftoverBackend();
+  await store().initializeBackend();
+  expect(store()).toMatchObject({ isRecording: true, traceEpoch: 3, traceFrameCount: 7 });
+});
+
+test("nothing starts if the earlier page's session can't be stopped", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  answer({ go_offline: new Error("no answer") });
+  await store().initializeBackend();
+  expect(listeners.size).toBe(0);
+  expect(store().notice?.text).toContain("no answer");
+  log.mockRestore();
+});
+
+test("a slow driver doesn't hold up the listeners, and its old answer is ignored", async () => {
+  const listed = hold("get_interfaces");
+  await store().initializeBackend();
+  expect(listeners.size).toBe(7);
+
+  const now = [{ id: "pcan_usb1" }];
+  listeners.get("interfaces-changed")!({ payload: now });
+  listed([{ id: "vcan0" }]);
+  await settle();
+  expect(store().availableInterfaces).toBe(now);
+});
+
+test("the interfaces are listed even if no event comes", async () => {
+  answer({ get_interfaces: [{ id: "vcan0" }] });
+  await store().initializeBackend();
+  await settle();
+  expect(store().availableInterfaces).toEqual([{ id: "vcan0" }]);
+});
+
+test.each(["go_offline", "a listener"])(
   "cleanup while waiting for %s leaves nothing behind",
   async (step) => {
     const timer = vi.spyOn(globalThis, "setInterval");
     let release: (value?: unknown) => void;
-    if (step === "get_interfaces") {
-      release = hold("get_interfaces");
+    if (step === "go_offline") {
+      release = hold("go_offline");
     } else {
       listenGate.opened = new Promise((resolve) => (release = resolve));
     }

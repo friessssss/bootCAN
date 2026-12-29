@@ -400,6 +400,28 @@ async function startRowJob(id: string) {
   }
 }
 
+/** Shows a recording that an earlier page started, which goes on without it. */
+async function showBackendTrace(link: BackendLink) {
+  const { traceEpoch } = useCanStore.getState();
+  try {
+    const window = await invoke<TraceWindow>("get_trace_window", { limit: TRACE_WINDOW });
+    useCanStore.setState((s) => {
+      // Not if the user started or cleared a recording meanwhile
+      if (link.closed || s.traceEpoch !== traceEpoch) return s;
+      return {
+        isRecording: window.recording,
+        traceEpoch: window.epoch,
+        traceMessages: window.frames,
+        traceHighWater: window.frameCount,
+        traceFrameCount: window.frameCount,
+        traceTruncated: window.truncated,
+      };
+    });
+  } catch (error) {
+    console.error("Failed to read the trace:", error);
+  }
+}
+
 export const useCanStore = create<CanState>((set, get) => ({
   notice: null,
   availableInterfaces: [],
@@ -452,12 +474,14 @@ export const useCanStore = create<CanState>((set, get) => ({
     };
 
     try {
-      const interfaces = await invoke<InterfaceInfo[]>("get_interfaces");
-      if (link.closed) return;
-      set({ availableInterfaces: interfaces });
+      // An earlier page may have left nets connected and messages running,
+      // which this page knows nothing about. Before anything else, stop them.
+      await invoke("go_offline");
 
       // Hot-plug: the backend re-enumerates every 2s and emits on changes
+      let interfacesChanged = false;
       await subscribe<InterfaceInfo[]>("interfaces-changed", (event) => {
+        interfacesChanged = true;
         set({ availableInterfaces: event.payload });
       });
 
@@ -662,9 +686,23 @@ export const useCanStore = create<CanState>((set, get) => ({
           // ignore
         }
       }, 500);
+
+      // Without waiting: a slow driver must not hold up the listeners.
+      invoke<InterfaceInfo[]>("get_interfaces")
+        .then((interfaces) => {
+          // An event that came first is newer.
+          if (!link.closed && !interfacesChanged) set({ availableInterfaces: interfaces });
+        })
+        .catch((error) => console.error("Failed to list the interfaces:", error));
+      await showBackendTrace(link);
     } catch (error) {
       console.error("Failed to initialize backend:", error);
-      if (!link.closed) cleanupCanStore(); // Allow retry on error
+      if (link.closed) return;
+      cleanupCanStore(); // Allow retry on error
+      get().setNotice({
+        kind: "error",
+        text: `bootCAN couldn't start properly. Close it and open it again. ${errorText(error)}`,
+      });
     }
   },
 

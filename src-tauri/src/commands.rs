@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Runtime, State};
 
 /// Forwards session events to the frontend.
-pub(crate) fn emitter(app: AppHandle) -> EventEmitter {
+pub(crate) fn emitter<R: Runtime>(app: AppHandle<R>) -> EventEmitter {
     Arc::new(move |event, payload| {
         if let Err(e) = app.emit(event, payload) {
             log::error!("Failed to emit {}: {:?}", event, e);
@@ -32,7 +32,10 @@ pub(crate) fn emitter(app: AppHandle) -> EventEmitter {
 /// Get list of available CAN interfaces
 #[tauri::command]
 pub async fn get_interfaces() -> Result<Vec<InterfaceInfo>, String> {
-    Ok(enumerate_interfaces())
+    // Asks the driver, which can take a while.
+    tokio::task::spawn_blocking(enumerate_interfaces)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Connect a specific channel by its ID
