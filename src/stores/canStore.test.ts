@@ -154,7 +154,7 @@ test("nothing starts if the earlier page's session can't be stopped", async () =
 test("a slow driver doesn't hold up the listeners, and its old answer is ignored", async () => {
   const listed = hold("get_interfaces");
   await store().initializeBackend();
-  expect(listeners.size).toBe(7);
+  expect(listeners.size).toBe(8);
 
   const now = [{ id: "pcan_usb1" }];
   listeners.get("interfaces-changed")!({ payload: now });
@@ -190,7 +190,7 @@ test.each(["go_offline", "a listener"])(
     expect(timer).not.toHaveBeenCalled();
 
     await store().initializeBackend();
-    expect(listeners.size).toBe(7);
+    expect(listeners.size).toBe(8);
     expect(timer).toHaveBeenCalledTimes(1);
     timer.mockRestore();
   }
@@ -610,6 +610,88 @@ test("a send that works removes the notice about the last one", async () => {
   store().setNotice({ kind: "error", text: "Couldn't send r1: the queue is full" });
   await store().sendTransmitRowOnce("r1");
   expect(store().notice).toBeNull();
+});
+
+/** Starts with a backend that has nothing to show and accepts every command. */
+async function startQuietly() {
+  const trace = { recording: false, frameCount: 0, truncated: false, epoch: 0, frames: [] };
+  answer({ get_trace_window: trace, get_interfaces: [] });
+  await store().initializeBackend();
+}
+
+/** What the backend says when a running job's frame isn't accepted. */
+const sendFails = (jobId: string, error = "the queue is full") =>
+  listeners.get("periodic-send-failed")!({ payload: { jobId, error } });
+const unsent = (name: string, error = "the queue is full") =>
+  `Couldn't send the cyclic message ${name}: ${error}`;
+
+test("running messages that can't be sent are named, and keep running", async () => {
+  await startQuietly();
+  const rows = [running("r1", "job1"), running("r2", "job2")];
+  useCanStore.setState({ nets: [net("a")], transmitRows: rows });
+
+  sendFails("job1");
+  expect(store().notice).toMatchObject({ kind: "error", text: unsent("r1") });
+  // Neither replaces the other, and a repeat doesn't add up.
+  sendFails("job2");
+  sendFails("job1", "bus off");
+  expect(store().notice!.text).toBe(`${unsent("r2")}\n${unsent("r1", "bus off")}`);
+  sendFails("gone");
+  expect(store().notice!.text).toBe(`${unsent("r2")}\n${unsent("r1", "bus off")}`);
+  expect(store().transmitRows).toBe(rows);
+
+  await store().toggleTransmitRowPaused("r1");
+  expect(callsTo("stop_periodic_transmit")).toEqual([
+    ["stop_periodic_transmit", { jobId: "job1" }],
+  ]);
+});
+
+test("a message that can't be sent doesn't hide another notice", async () => {
+  await startQuietly();
+  useCanStore.setState({ nets: [net("a")], transmitRows: [running("r1", "job1")] });
+  store().setNotice({ kind: "info", text: "bootCAN is up to date." });
+  sendFails("job1");
+  expect(store().notice).toMatchObject({
+    kind: "error",
+    text: `bootCAN is up to date.\n${unsent("r1")}`,
+  });
+});
+
+test("a first frame that fails before the start is answered is still reported", async () => {
+  await startQuietly();
+  useCanStore.setState({ nets: [net("a")], transmitRows: [row("r1")] });
+  const answerStart = hold("start_periodic_transmit");
+  const starting = store().toggleTransmitRowPaused("r1");
+  sendFails("job1");
+  expect(store().notice).toBeNull();
+  answerStart("job1");
+  await starting;
+  expect(rowById("r1")!.backendJobId).toBe("job1");
+  expect(store().notice!.text).toBe(unsent("r1"));
+});
+
+test("a problem that is solved takes only its own part of the notice away", async () => {
+  await startQuietly();
+  useCanStore.setState({ nets: [net("a")], transmitRows: [running("r1", "job1")] });
+  store().setNotice({ kind: "error", text: "Couldn't send r1: the queue is full" });
+  sendFails("job1");
+  await store().sendTransmitRowOnce("r1");
+  expect(store().notice!.text).toBe(unsent("r1"));
+});
+
+/**
+ * Such a component is drawn again for every change of the store, so also for
+ * every step of scrolling in the trace and for every batch of frames.
+ */
+test("every component says which part of the store it uses", () => {
+  const sources = import.meta.glob<string>("../**/*.tsx", {
+    query: "?raw",
+    import: "default",
+    eager: true,
+  });
+  expect(Object.keys(sources).length).toBeGreaterThan(10);
+  const whole = Object.keys(sources).filter((file) => /useCanStore\(\s*\)/.test(sources[file]));
+  expect(whole).toEqual([]);
 });
 
 test("a new trace starts at its end again", async () => {

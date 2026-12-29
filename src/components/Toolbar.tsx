@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useCanStore, useAnyConnected, type CanState } from "../stores/canStore";
 import { useSetupStore } from "../stores/setupStore";
 import { useUpdateStore } from "../stores/updateStore";
@@ -26,8 +27,41 @@ const EXPORT_FORMATS: { id: ExportFormat; label: string }[] = [
 export const CHECK_SETUP_ID = "check-setup";
 
 export function Toolbar() {
-  const { isPaused, togglePause, clearMessages, viewMode, setViewMode, isRecording, toggleRecording, exportTrace, traceFrameCount, playbackFrameCount, saveProject, loadProject, setNotice, viewTab, setViewTab } =
-    useCanStore();
+  const {
+    isPaused,
+    togglePause,
+    clearMessages,
+    viewMode,
+    setViewMode,
+    isRecording,
+    toggleRecording,
+    exportTrace,
+    traceFrameCount,
+    playbackFrameCount,
+    saveProject,
+    loadProject,
+    setNotice,
+    viewTab,
+    setViewTab,
+  } = useCanStore(
+    useShallow((s) => ({
+      isPaused: s.isPaused,
+      togglePause: s.togglePause,
+      clearMessages: s.clearMessages,
+      viewMode: s.viewMode,
+      setViewMode: s.setViewMode,
+      isRecording: s.isRecording,
+      toggleRecording: s.toggleRecording,
+      exportTrace: s.exportTrace,
+      traceFrameCount: s.traceFrameCount,
+      playbackFrameCount: s.playbackFrameCount,
+      saveProject: s.saveProject,
+      loadProject: s.loadProject,
+      setNotice: s.setNotice,
+      viewTab: s.viewTab,
+      setViewTab: s.setViewTab,
+    }))
+  );
   const anyConnected = useAnyConnected();
   const openSetup = useSetupStore((s) => s.openScreen);
   const exportFormat = useCanStore((s) => s.exportFormat);

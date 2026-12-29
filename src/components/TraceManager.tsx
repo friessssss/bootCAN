@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import { errorText, useCanStore } from "../stores/canStore";
 import { open } from "@tauri-apps/plugin-dialog";
 import { PlayIcon, PauseIcon, StopIcon, FolderOpenIcon } from "./icons";
@@ -16,7 +17,21 @@ export function TraceManager() {
     resumePlayback,
     setPlaybackSpeed,
     setNotice,
-  } = useCanStore();
+  } = useCanStore(
+    useShallow((s) => ({
+      playbackState: s.playbackState,
+      playbackSpeed: s.playbackSpeed,
+      loadedTraceFile: s.loadedTraceFile,
+      playbackFrameCount: s.playbackFrameCount,
+      loadTrace: s.loadTrace,
+      startPlayback: s.startPlayback,
+      stopPlayback: s.stopPlayback,
+      pausePlayback: s.pausePlayback,
+      resumePlayback: s.resumePlayback,
+      setPlaybackSpeed: s.setPlaybackSpeed,
+      setNotice: s.setNotice,
+    }))
+  );
 
   const handleLoadTrace = async () => {
     try {

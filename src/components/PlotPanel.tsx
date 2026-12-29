@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useMemo } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
+import { useShallow } from "zustand/react/shallow";
 import { errorText, useCanStore, CanFrame } from "../stores/canStore";
 import { SignalSelector } from "./SignalSelector";
 import { PauseIcon, PlayIcon, TrashIcon, XMarkIcon, FolderOpenIcon } from "./icons";
@@ -39,7 +40,25 @@ export function PlotPanel() {
     playbackState,
     loadedTraceFile,
     setNotice,
-  } = useCanStore();
+  } = useCanStore(
+    useShallow((s) => ({
+      selectedPlotSignals: s.selectedPlotSignals,
+      plotData: s.plotData,
+      isPlotPaused: s.isPlotPaused,
+      plotTimeWindow: s.plotTimeWindow,
+      plotMaxDataPoints: s.plotMaxDataPoints,
+      removePlotSignal: s.removePlotSignal,
+      clearPlotData: s.clearPlotData,
+      togglePlotPause: s.togglePlotPause,
+      setPlotTimeWindow: s.setPlotTimeWindow,
+      setPlotData: s.setPlotData,
+      nets: s.nets,
+      loadTrace: s.loadTrace,
+      playbackState: s.playbackState,
+      loadedTraceFile: s.loadedTraceFile,
+      setNotice: s.setNotice,
+    }))
+  );
 
   const symbolNetIds = useMemo(
     () => new Set(nets.filter((n) => n.symbolFilePath && !n.symbolsMissing).map((n) => n.id)),

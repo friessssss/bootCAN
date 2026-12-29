@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-shell";
 import type { DriverInstall, InstallProgress, SetupStatus } from "../types/can";
-import { errorText, useCanStore, type Notice } from "./canStore";
+import { errorText, removeNotices, useCanStore, type Notice } from "./canStore";
 
 /**
  * The only addresses the app may open. `plugins.shell.open` in tauri.conf.json
@@ -485,8 +485,7 @@ export const useSetupStore = create<SetupState>((set, get) => ({
   },
 
   openScreen: () => {
-    const { notice, setNotice } = useCanStore.getState();
-    if (notice?.action === "checkSetup") setNotice(null);
+    removeNotices((part) => part.action === "checkSetup");
     // Still says how an install ended that was left before its end.
     set({ screen: "setup" });
   },

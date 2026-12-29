@@ -249,12 +249,44 @@ describe("store", () => {
       useUpdateStore.setState(initial, true);
       can().setNotice({ kind: "error", text: "The driver has stopped.", action: "checkSetup" });
       await store().checkOnLaunch();
-      expect(can().notice).toEqual({
+      expect(can().notice).toMatchObject({
         kind: "error",
         text: "The driver has stopped.\nThe update to 0.4.1 didn't finish.",
         action: "checkSetup",
-        appWide: true,
       });
+    });
+
+    const UNFINISHED = "The update to 0.4.1 didn't finish.";
+
+    test("seeing the setup keeps what the notice says about the update", async () => {
+      answers.take_update_notice = UNFINISHED;
+      can().setNotice({ kind: "error", text: "The driver has stopped.", action: "checkSetup" });
+      await store().checkOnLaunch();
+      useSetupStore.getState().openScreen();
+      expect(can().notice).toEqual({ kind: "error", text: UNFINISHED, appWide: true });
+    });
+
+    test("an update that didn't finish stays when the problem above it is gone", async () => {
+      answers.take_update_notice = UNFINISHED;
+      can().setNotice({ kind: "error", text: "Couldn't save the project: disk full" });
+      await store().checkOnLaunch();
+      await can().saveProject("/a.bootcan");
+      expect(can().notice).toEqual({ kind: "error", text: UNFINISHED, appWide: true });
+    });
+
+    test("an update that didn't finish stays with a symbol file that is put right", async () => {
+      const failure = "Couldn't load symbol file a.dbc for Net 1: no such file";
+      const id = can().addNet();
+      answers.load_dbc = new Error("no such file");
+      await can().attachSymbolFile(id, async () => "/a.dbc");
+      expect(can().notice!.text).toBe(failure);
+      answers.take_update_notice = UNFINISHED;
+      await store().checkOnLaunch();
+      expect(can().notice!.text).toBe(`${failure}\n${UNFINISHED}`);
+
+      Object.assign(answers, { load_dbc: null, get_message_names: {} });
+      await can().attachSymbolFile(id, async () => "/a.dbc");
+      expect(can().notice).toEqual({ kind: "error", text: UNFINISHED, appWide: true });
     });
 
     test("a manual check says when bootCAN is current", async () => {

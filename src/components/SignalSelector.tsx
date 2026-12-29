@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useShallow } from "zustand/react/shallow";
 import { useCanStore } from "../stores/canStore";
 import { MagnifyingGlassIcon, ChevronDownIcon, XMarkIcon } from "./icons";
 
@@ -27,7 +28,19 @@ interface SignalOption {
 }
 
 export function SignalSelector() {
-  const { selectedPlotSignals, addPlotSignal, removePlotSignal, nets } = useCanStore();
+  const {
+    selectedPlotSignals,
+    addPlotSignal,
+    removePlotSignal,
+    nets,
+  } = useCanStore(
+    useShallow((s) => ({
+      selectedPlotSignals: s.selectedPlotSignals,
+      addPlotSignal: s.addPlotSignal,
+      removePlotSignal: s.removePlotSignal,
+      nets: s.nets,
+    }))
+  );
   const [isOpen, setIsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [allSignals, setAllSignals] = useState<MessageWithSignals[]>([]);

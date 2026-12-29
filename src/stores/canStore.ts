@@ -33,19 +33,16 @@ export type {
 export interface Notice {
   kind: "error" | "info";
   text: string;
-  /** The parts of `text` about symbol files, so each can be cleared alone. */
-  symbolFailures?: SymbolFailure[];
-  /** What the notice was before something was added to its text. */
-  lead?: Notice;
   /** Adds a button that opens the setup screen. */
   action?: "checkSetup";
   /** About bootCAN or this computer, so opening a project doesn't clear it. */
   appWide?: boolean;
-}
-
-interface SymbolFailure {
-  netId: string;
-  text: string;
+  /** The net whose symbol file couldn't be loaded. */
+  symbolNetId?: string;
+  /** The row whose cyclic message couldn't be sent. */
+  unsentRowId?: string;
+  /** The separate notices shown together in this one; see `combineNotices`. */
+  parts?: Notice[];
 }
 
 export interface CanState {
@@ -212,6 +209,8 @@ let backendLink: BackendLink | null = null;
 const startingRowIds = new Set<string>();
 /** Jobs that ended while a start was still waiting for its answer. */
 const endedJobIds = new Set<string>();
+/** Why jobs couldn't send while a start was still waiting for its answer. */
+const earlySendFailures = new Map<string, string>();
 
 /** Number of the latest project open that was asked for. */
 let latestOpen = 0;
@@ -223,7 +222,7 @@ let shownOpen = 0;
  * Failed attaches that a waiting open is about to make irrelevant. They are
  * only shown if that open fails and the session stays.
  */
-let heldFailures: SymbolFailure[] = [];
+let heldFailures: Notice[] = [];
 /** Resolves when every earlier turn is over; see `takeSessionTurn`. */
 let sessionFree: Promise<void> = Promise.resolve();
 
@@ -290,41 +289,59 @@ export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function symbolFileFailure(net: Net, filePath: string, error: unknown): SymbolFailure {
+function symbolFileFailure(net: Net, filePath: string, error: unknown): Notice {
   const fileName = filePath.split(/[\\/]/).pop();
   return {
-    netId: net.id,
+    kind: "error",
+    symbolNetId: net.id,
     text: `Couldn't load symbol file ${fileName} for ${net.name}: ${errorText(error)}`,
   };
 }
 
-/** `lead` with an error added below it, or a notice of its own. */
-function addError(lead: Notice | null | undefined, text: string): Notice {
-  return lead
-    ? { ...lead, kind: "error", text: `${lead.text}\n${text}`, lead }
-    : { kind: "error", text };
+/** The separate notices shown in one. */
+function noticeParts(notice: Notice | null): Notice[] {
+  return notice ? (notice.parts ?? [notice]) : [];
 }
 
-function symbolNotice(symbolFailures: SymbolFailure[], lead?: Notice | null): Notice | null {
-  if (symbolFailures.length === 0) return lead ?? null;
-  return { ...addError(lead, symbolFailures.map((f) => f.text).join("\n")), symbolFailures };
+/** Shows notices together, in this order. Each can still be removed alone. */
+function combineNotices(notices: Notice[]): Notice | null {
+  const parts = notices.flatMap(noticeParts);
+  if (parts.length <= 1) return parts[0] ?? null;
+  return {
+    kind: parts.some((p) => p.kind === "error") ? "error" : "info",
+    text: parts.map((p) => p.text).join("\n"),
+    action: parts.find((p) => p.action)?.action,
+    parts,
+  };
 }
 
-/** The part of the notice that is not about the project. */
-function appWidePart(notice: Notice | null): Notice | null {
-  while (notice?.lead?.appWide) notice = notice.lead;
-  return notice?.appWide ? notice : null;
+/** Adds to what is shown now, below it. */
+export function addNotice(added: Notice) {
+  const { notice, setNotice } = useCanStore.getState();
+  setNotice(combineNotices([...noticeParts(notice), added]));
 }
+
+/** Removes the matching parts of what is shown now and keeps the others. */
+export function removeNotices(matches: (part: Notice) => boolean) {
+  const { notice, setNotice } = useCanStore.getState();
+  const parts = noticeParts(notice);
+  const kept = parts.filter((part) => !matches(part));
+  if (kept.length < parts.length) setNotice(combineNotices(kept));
+}
+
+/** The parts of the notice that are not about the project. */
+const appWideParts = (notice: Notice | null) => noticeParts(notice).filter((p) => p.appWide);
 
 /**
  * Says why a project didn't open. The session stays, and with it what is
  * wrong with its symbols.
  */
-function showOpenFailure(text: string, held: SymbolFailure[] = []) {
+function showOpenFailure(text: string, held: Notice[] = []) {
   const { notice, setNotice } = useCanStore.getState();
-  const shown = notice?.symbolFailures ?? [];
-  const older = shown.filter((f) => !held.some((h) => h.netId === f.netId));
-  setNotice(symbolNotice([...older, ...held], addError(appWidePart(notice), text)));
+  const older = noticeParts(notice).filter(
+    (p) => p.symbolNetId && !held.some((h) => h.symbolNetId === p.symbolNetId)
+  );
+  setNotice(combineNotices([...appWideParts(notice), { kind: "error", text }, ...older, ...held]));
 }
 
 /** The form in which the backend reads a filter rule, or null if it has none. */
@@ -349,8 +366,17 @@ function backendFilterRule(f: CanState["filters"][number]) {
 
 /** Drop a notice about a failure that has since been put right. */
 function dropNotice(prefix: string) {
-  const { notice, setNotice } = useCanStore.getState();
-  if (notice?.text.startsWith(prefix)) setNotice(null);
+  removeNotices((part) => part.text.startsWith(prefix));
+}
+
+/** Names the row whose running job couldn't send. The job goes on trying. */
+function showSendFailure(row: TransmitRow, error: string) {
+  removeNotices((part) => part.unsentRowId === row.id);
+  addNotice({
+    kind: "error",
+    text: `Couldn't send the cyclic message ${row.name}: ${error}`,
+    unsentRowId: row.id,
+  });
 }
 
 async function stopJob(jobId: string) {
@@ -410,12 +436,17 @@ async function startRowJob(id: string) {
       ),
     }));
     dropNotice(failure);
+    const sendError = earlySendFailures.get(jobId);
+    if (sendError !== undefined) showSendFailure(now, sendError);
   } catch (e) {
     console.error("Failed to start periodic transmit:", e);
     useCanStore.getState().setNotice({ kind: "error", text: failure + errorText(e) });
   } finally {
     startingRowIds.delete(id);
-    if (startingRowIds.size === 0) endedJobIds.clear();
+    if (startingRowIds.size === 0) {
+      endedJobIds.clear();
+      earlySendFailures.clear();
+    }
   }
 }
 
@@ -535,6 +566,15 @@ export const useCanStore = create<CanState>((set, get) => ({
               : r
           ),
         }));
+      });
+
+      // The driver doesn't accept a cyclic message. Its job goes on trying.
+      await subscribe<{ jobId: string; error: string }>("periodic-send-failed", (event) => {
+        const { jobId, error } = event.payload;
+        const row = get().transmitRows.find((r) => r.backendJobId === jobId);
+        if (row) showSendFailure(row, error);
+        // Maybe the start of this job hasn't been answered yet.
+        else if (startingRowIds.size > 0) earlySendFailures.set(jobId, error);
       });
 
       // Everything was stopped, for an update or another project. Nothing
@@ -1054,23 +1094,20 @@ export const useCanStore = create<CanState>((set, get) => ({
       const net = get().nets.find((n) => n.id === netId);
       if (!net || shown !== shownOpen) return;
 
-      const isOther = (f: SymbolFailure) => f.netId !== netId;
+      const isOther = (f: Notice) => f.symbolNetId !== netId;
       try {
         await get().loadSymbolFile(netId, filePath);
       } catch (error) {
         const failure = symbolFileFailure(net, filePath, error);
         if (current === currentOpen) {
-          get().setNotice(symbolNotice([failure], appWidePart(get().notice)));
+          get().setNotice(combineNotices([...appWideParts(get().notice), failure]));
         }
         // A newer project is waiting to replace this session.
         else heldFailures = [...heldFailures.filter(isOther), failure];
         return;
       }
       heldFailures = heldFailures.filter(isOther);
-      const { notice } = get();
-      if (notice?.symbolFailures && !notice.symbolFailures.every(isOther)) {
-        get().setNotice(symbolNotice(notice.symbolFailures.filter(isOther), notice.lead));
-      }
+      removeNotices((part) => !isOther(part));
     } finally {
       turn.release();
     }
@@ -1318,16 +1355,15 @@ export const useCanStore = create<CanState>((set, get) => ({
         plotData: new Map(),
         playbackState: "stopped", // going offline stops playback
         // A newer open may have failed meanwhile; keep what it said.
-        notice:
+        notice: combineNotices(
           opening === latestOpen
-            ? appWidePart(notice)
-            : notice?.symbolFailures
-              ? symbolNotice([], notice.lead)
-              : notice,
+            ? appWideParts(notice)
+            : noticeParts(notice).filter((p) => !p.symbolNetId && !p.unsentRowId)
+        ),
       });
 
       // Load symbol files (also updates the backend databases)
-      const failures: SymbolFailure[] = [];
+      const failures: Notice[] = [];
       for (const net of nets) {
         if (opening !== currentOpen) return;
         if (!net.symbolFilePath) continue;
@@ -1343,16 +1379,14 @@ export const useCanStore = create<CanState>((set, get) => ({
       if (opening !== currentOpen) return;
       // Older versions didn't save it, and a wrong guess hides messages.
       if (!project.filterLogic && filters.length > 1) {
-        const lead = appWidePart(get().notice);
         const text =
           "This project doesn't say how its filters work together. Check whether messages must match all rules or any of them.";
-        get().setNotice(lead ? { ...lead, text: `${lead.text}\n${text}`, lead } : { kind: "info", text });
+        get().setNotice(combineNotices([...appWideParts(get().notice), { kind: "info", text }]));
       }
       if (failures.length > 0) {
-        get().setNotice(symbolNotice(
-            failures,
-            opening === latestOpen ? get().notice : appWidePart(get().notice)
-          ));
+        const { notice } = get();
+        const kept = opening === latestOpen ? noticeParts(notice) : appWideParts(notice);
+        get().setNotice(combineNotices([...kept, ...failures]));
       }
     } catch (error) {
       if (opening === currentOpen) {

@@ -380,6 +380,25 @@ describe("setupStore", () => {
     expect(await relaunch(gone)).toBeNull();
   });
 
+  test("opening setup keeps the parts of the notice it can't help with", async () => {
+    const driver = {
+      kind: "error",
+      text: "The driver has stopped.",
+      action: "checkSetup",
+      appWide: true,
+    } as const;
+    const id = can().addNet();
+    can().setNotice(driver);
+    answers.load_dbc = new Error("no such file");
+    await can().attachSymbolFile(id, async () => "/a.dbc");
+    expect(can().notice!.text).toContain("The driver has stopped.\nCouldn't load symbol file");
+    expect(can().notice!.action).toBe("checkSetup");
+
+    store().openScreen();
+    expect(can().notice!.text).toBe("Couldn't load symbol file a.dbc for Net 1: no such file");
+    expect(can().notice!.action).toBeUndefined();
+  });
+
   test("a working driver on an unsupported PC is only missed when it really fails", async () => {
     const unsupported = (adapter: Partial<SetupStatus["adapter"]>) =>
       status({

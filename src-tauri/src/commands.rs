@@ -95,10 +95,11 @@ pub async fn get_bus_stats(state: State<'_, AppState>) -> Result<BusStats, Strin
 #[tauri::command]
 pub async fn start_periodic_transmit(
     state: State<'_, AppState>,
+    app: AppHandle,
     frame: FramePayload,
     interval_ms: u64,
 ) -> Result<String, String> {
-    session::start_job(&state, frame, interval_ms).await
+    session::start_job(&state, &emitter(app), frame, interval_ms).await
 }
 
 /// Stop periodic message transmission

@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import type { UpdateInfo, UpdateProgress, UpdateState } from "../types/can";
-import { errorText, useCanStore, type CanState, type Notice } from "./canStore";
+import { addNotice, errorText, removeNotices, useCanStore, type CanState, type Notice } from "./canStore";
 import { openInBrowser, useSetupStore } from "./setupStore";
 
 export type UpdateStep =
@@ -148,13 +148,7 @@ function setupFinished(): Promise<void> {
 async function reportUnfinishedUpdate() {
   try {
     const text = await invoke<string | null>("take_update_notice");
-    if (!text) return;
-    const { notice, setNotice } = useCanStore.getState();
-    setNotice(
-      notice
-        ? { ...notice, text: `${notice.text}\n${text}`, appWide: true }
-        : { kind: "error", text, appWide: true }
-    );
+    if (text) addNotice({ kind: "error", text, appWide: true });
   } catch (error) {
     console.error("Failed to ask about the last update:", error);
   }
@@ -189,7 +183,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
   checkNow: async () => {
     if (get().checking) return;
     const { setNotice } = useCanStore.getState();
-    if (checkNotice && useCanStore.getState().notice === checkNotice) setNotice(null);
+    removeNotices((part) => part === checkNotice);
     checkNotice = null;
     set({ checking: true });
     try {

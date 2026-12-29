@@ -28,7 +28,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 use tokio::task::JoinHandle;
 
@@ -37,6 +37,9 @@ pub type EventEmitter = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 
 /// Maximum frames drained from a channel per receive-pump tick.
 const RX_BATCH_SIZE: usize = 2048;
+
+/// A cyclic message that can't be sent is reported at most this often.
+const FAILURE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 const NOT_CONNECTED: &str = "Net is not connected";
 const GOING_OFFLINE: &str = "bootCAN is going offline";
@@ -355,8 +358,13 @@ pub async fn send_once(state: &AppState, frame: FramePayload) -> Result<(), Stri
 /// Start sending a frame every `interval_ms` on the connected net it names.
 /// Returns the job id. The job ends with that net's current connection, and
 /// whatever closes the connection reports it.
+///
+/// Emits `periodic-send-failed` when the driver doesn't accept the frame; see
+/// `FailureReports`. The job goes on trying. The first event can come before
+/// this returns the job id.
 pub async fn start_job(
     state: &AppState,
+    emit: &EventEmitter,
     frame: FramePayload,
     interval_ms: u64,
 ) -> Result<String, String> {
@@ -380,6 +388,8 @@ pub async fn start_job(
     let mut jobs = state.periodic_jobs.write();
     refuse_when_going_offline(state)?;
     let task = tokio::spawn(cyclic_loop(
+        emit.clone(),
+        job_id.clone(),
         channel,
         connection,
         frame.clone(),
@@ -458,8 +468,40 @@ pub async fn start_playback(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
+/// Decides which failures of a job the user hears about: one for each run of
+/// failures, and never two within `FAILURE_REPORT_INTERVAL`.
+#[derive(Default)]
+struct FailureReports {
+    /// The current run of failures has been reported.
+    reported: bool,
+    last: Option<Instant>,
+}
+
+impl FailureReports {
+    /// Whether to report the failure at `now`. A run that begins too soon after
+    /// the last report is reported later, if it lasts.
+    fn failed(&mut self, now: Instant) -> bool {
+        let too_soon = self
+            .last
+            .is_some_and(|last| now.duration_since(last) < FAILURE_REPORT_INTERVAL);
+        if self.reported || too_soon {
+            return false;
+        }
+        self.reported = true;
+        self.last = Some(now);
+        true
+    }
+
+    fn worked(&mut self) {
+        self.reported = false;
+    }
+}
+
 /// Sends the job's frame on every tick until cancelled or its connection ends.
+#[allow(clippy::too_many_arguments)]
 async fn cyclic_loop(
+    emit: EventEmitter,
+    job_id: String,
     channel: Arc<RwLock<Channel>>,
     connection: u64,
     frame: Arc<RwLock<CanFrame>>,
@@ -471,6 +513,7 @@ async fn cyclic_loop(
     let mut interval = tokio::time::interval(period);
     // After a delay, never catch up with a burst.
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut reports = FailureReports::default();
     loop {
         tokio::select! {
             // Check for cancellation first, so a due tick can't win over it.
@@ -488,9 +531,21 @@ async fn cyclic_loop(
             let frame = frame.read().clone();
             transmit(&mut channel, frame)
         };
-        if let Ok(sent) = sent {
-            count.fetch_add(1, Ordering::Relaxed);
-            batcher.push(sent);
+        match sent {
+            Ok(sent) => {
+                reports.worked();
+                count.fetch_add(1, Ordering::Relaxed);
+                batcher.push(sent);
+            }
+            Err(e) => {
+                if reports.failed(Instant::now()) {
+                    log::warn!("Periodic transmit job {} can't send: {}", job_id, e);
+                    emit(
+                        "periodic-send-failed",
+                        serde_json::json!({ "jobId": job_id, "error": e }),
+                    );
+                }
+            }
         }
     }
 }
@@ -575,7 +630,7 @@ async fn stats_loop(
 ) {
     let mut interval = tokio::time::interval(Duration::from_millis(100));
     let mut last_bits_total = 0u64;
-    let mut last_update_time = std::time::Instant::now();
+    let mut last_update_time = Instant::now();
 
     loop {
         interval.tick().await;
@@ -587,7 +642,7 @@ async fn stats_loop(
             }
 
             // Bus load from the observed wire-bit rate
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             let elapsed = now.duration_since(last_update_time).as_secs_f64();
             if elapsed > 0.0 {
                 let bits_delta = channel.stats.bits_total.saturating_sub(last_bits_total);
@@ -621,7 +676,6 @@ mod tests {
     use crate::hal::traits::{BusState, CanFilter, CanInterface, InterfaceInfo};
     use parking_lot::Mutex;
     use std::sync::atomic::AtomicBool;
-    use std::time::Instant;
 
     type Events = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
 
@@ -699,6 +753,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeDevice {
         unplugged: Arc<AtomicBool>,
+        refusing: Arc<AtomicBool>,
         /// Frames that wait for the bus
         unsent: Arc<AtomicUsize>,
     }
@@ -717,6 +772,9 @@ mod tests {
             true
         }
         fn send(&mut self, _frame: &CanFrame) -> Result<(), String> {
+            if self.refusing.load(Ordering::Relaxed) {
+                return Err("queue full".to_string());
+            }
             self.unsent.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
@@ -758,8 +816,12 @@ mod tests {
             .await
             .unwrap();
         let mut jobs = vec![
-            start_job(&state, frame(Some("a")), 10).await.unwrap(),
-            start_job(&state, frame(Some("b")), 10).await.unwrap(),
+            start_job(&state, &emit, frame(Some("a")), 10)
+                .await
+                .unwrap(),
+            start_job(&state, &emit, frame(Some("b")), 10)
+                .await
+                .unwrap(),
         ];
         wait_until("both jobs send", || {
             tx_count(&state, "a") > 1 && tx_count(&state, "b") > 1
@@ -829,7 +891,7 @@ mod tests {
         let guard = go_offline(&state, &emit).await;
         let connected = connect(&state, emit.clone(), "a", "vcan0", 500_000).await;
         assert_eq!(connected.unwrap_err(), refused);
-        let started = start_job(&state, frame(Some("a")), 10).await;
+        let started = start_job(&state, &emit, frame(Some("a")), 10).await;
         assert_eq!(started.unwrap_err(), refused);
         let sent = send_once(&state, frame(Some("a"))).await;
         assert_eq!(sent.unwrap_err(), refused);
@@ -956,7 +1018,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, frame(Some("a")), 1).await.unwrap();
+        let job = start_job(&state, &emit, frame(Some("a")), 1).await.unwrap();
         wait_until("job sends", || tx_count(&state, "a") > 1).await;
 
         let b_net = net_guard(&state, "b");
@@ -975,8 +1037,8 @@ mod tests {
         let a_guard = a_net.lock().await;
         let a_users = Arc::strong_count(&a_net);
         let starting = {
-            let state = state.clone();
-            tokio::spawn(async move { start_job(&state, frame(Some("a")), 1).await })
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { start_job(&state, &emit, frame(Some("a")), 1).await })
         };
         wait_for_new_user("start under way", &a_net, a_users).await;
 
@@ -991,7 +1053,7 @@ mod tests {
         drop(a_guard);
         let refused = "bootCAN is going offline";
         assert_eq!(starting.await.unwrap().unwrap_err(), refused);
-        let late = start_job(&state, frame(Some("a")), 1).await;
+        let late = start_job(&state, &emit, frame(Some("a")), 1).await;
         assert_eq!(late.unwrap_err(), refused);
         sleep_ms(50).await;
         assert_eq!(tx_count(&state, "a"), sent);
@@ -1013,7 +1075,9 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        start_job(&state, frame(Some("a")), 10).await.unwrap();
+        start_job(&state, &emit, frame(Some("a")), 10)
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1023,7 +1087,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, frame(Some("a")), 1).await.unwrap();
+        let job = start_job(&state, &emit, frame(Some("a")), 1).await.unwrap();
 
         let b_net = net_guard(&state, "b");
         let b_guard = b_net.lock().await;
@@ -1087,7 +1151,9 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, frame(Some("a")), 2_000).await.unwrap();
+        let job = start_job(&state, &emit, frame(Some("a")), 2_000)
+            .await
+            .unwrap();
         wait_until("first send", || tx_count(&state, "a") == 1).await;
 
         disconnect(&state, &emit, "a").await.unwrap();
@@ -1135,7 +1201,7 @@ mod tests {
                 error,
                 "{net:?}"
             );
-            let started = start_job(&state, frame(net), 10).await;
+            let started = start_job(&state, &emit, frame(net), 10).await;
             assert_eq!(started.unwrap_err(), error, "{net:?}");
         }
         assert!(state.periodic_jobs.read().is_empty());
@@ -1157,7 +1223,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        assert!(start_job(&state, frame(Some("a")), 0).await.is_err());
+        assert!(start_job(&state, &emit, frame(Some("a")), 0).await.is_err());
         assert!(state.periodic_jobs.read().is_empty());
     }
 
@@ -1168,7 +1234,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
+        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
         wait_until("job sends", || tx_count(&state, "a") > 1).await;
 
         stop_job(&state, &job).await;
@@ -1187,7 +1253,7 @@ mod tests {
         let (emit, _) = recording_emitter();
         let device = FakeDevice::default();
         connect_fake(&state, &emit, "a", &device).await;
-        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
+        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
         let unsent = || device.unsent.load(Ordering::Relaxed);
         wait_until("frames queue up", || unsent() > 2).await;
 
@@ -1202,6 +1268,63 @@ mod tests {
         assert_eq!(unsent(), 1);
     }
 
+    #[tokio::test]
+    async fn a_job_that_cannot_send_says_so_once_and_keeps_running() {
+        let state = AppState::default();
+        let (emit, events) = recording_emitter();
+        let device = FakeDevice::default();
+        connect_fake(&state, &emit, "a", &device).await;
+        device.refusing.store(true, Ordering::Relaxed);
+        let job = start_job(&state, &emit, frame(Some("a")), 2).await.unwrap();
+        let failures = || {
+            let events = events.lock();
+            let failures = events
+                .iter()
+                .filter(|(name, _)| name == "periodic-send-failed");
+            failures
+                .map(|(_, payload)| payload.clone())
+                .collect::<Vec<_>>()
+        };
+        let expected = [serde_json::json!({ "jobId": job, "error": "queue full" })];
+
+        wait_until("failure reported", || !failures().is_empty()).await;
+        sleep_ms(50).await;
+        assert_eq!(failures(), expected);
+        assert!(state.periodic_jobs.read().contains_key(&job));
+
+        // It sends again by itself. Failing again so soon is not reported.
+        device.refusing.store(false, Ordering::Relaxed);
+        wait_until("job sends again", || tx_count(&state, "a") > 1).await;
+        device.refusing.store(true, Ordering::Relaxed);
+        sleep_ms(50).await;
+        assert_eq!(failures(), expected);
+
+        stop_job(&state, &job).await;
+        assert!(state.periodic_jobs.read().is_empty());
+        assert!(ended_jobs(&events).is_empty());
+    }
+
+    #[test]
+    fn a_run_of_failures_is_reported_once_and_not_too_often() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut reports = FailureReports::default();
+        assert!(reports.failed(at(0)));
+        // Still the same run, however long it lasts
+        assert!(!reports.failed(at(1)));
+        assert!(!reports.failed(at(60)));
+
+        reports.worked();
+        assert!(reports.failed(at(61)));
+        reports.worked();
+        assert!(!reports.failed(at(62)));
+        reports.worked();
+        assert!(!reports.failed(at(70)));
+        // This run is still going on when it may be reported
+        assert!(reports.failed(at(71)));
+        assert!(!reports.failed(at(90)));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delayed_job_does_not_catch_up_with_a_burst() {
         let state = AppState::default();
@@ -1209,7 +1332,9 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        start_job(&state, frame(Some("a")), 100).await.unwrap();
+        start_job(&state, &emit, frame(Some("a")), 100)
+            .await
+            .unwrap();
         wait_until("job sends", || tx_count(&state, "a") > 0).await;
 
         let channel = channel(&state, "a");
@@ -1232,7 +1357,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
+        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
         assert!(update_job(&state, &job, frame(None)).is_err());
         assert!(update_job(&state, &job, frame(Some("b"))).is_err());
         update_job(&state, &job, frame(Some("a"))).unwrap();
@@ -1246,7 +1371,9 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        start_job(&state, frame(Some("a")), 20).await.unwrap();
+        start_job(&state, &emit, frame(Some("a")), 20)
+            .await
+            .unwrap();
         wait_until("job sends", || tx_count(&state, "a") > 0).await;
         {
             let channel = channel(&state, "a");
@@ -1291,8 +1418,8 @@ mod tests {
         wait_until("jobs taken", || state.periodic_jobs.read().is_empty()).await;
         assert_eq!(channel_state(&state, "a"), ChannelState::Connected);
         let starting = {
-            let state = state.clone();
-            tokio::spawn(async move { start_job(&state, frame(Some("a")), 1).await })
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { start_job(&state, &emit, frame(Some("a")), 1).await })
         };
         sleep_ms(50).await;
         finish.send(()).unwrap();
@@ -1344,8 +1471,8 @@ mod tests {
         connect(&state, emit.clone(), "b", "vcan1", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
-        let other = start_job(&state, frame(Some("b")), 5).await.unwrap();
+        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
+        let other = start_job(&state, &emit, frame(Some("b")), 5).await.unwrap();
 
         device.unplugged.store(true, Ordering::Relaxed);
         wait_until("clean-up", || task_count(&state, "a") == 0).await;
@@ -1378,7 +1505,7 @@ mod tests {
         for round in 0..120u64 {
             let device = FakeDevice::default();
             connect_fake(&state, &emit, "a", &device).await;
-            jobs.push(start_job(&state, frame(Some("a")), 1).await.unwrap());
+            jobs.push(start_job(&state, &emit, frame(Some("a")), 1).await.unwrap());
 
             device.unplugged.store(true, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_micros(round % 12 * 500)).await;
@@ -1412,7 +1539,7 @@ mod tests {
         let (emit, events) = recording_emitter();
         let device = FakeDevice::default();
         connect_fake(&state, &emit, "a", &device).await;
-        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
+        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
 
         // Queue the reconnect ahead of the lost connection's clean-up.
         let guard = net_guard(&state, "a");
@@ -1486,7 +1613,7 @@ mod tests {
             .dbc_databases
             .write()
             .insert("a".to_string(), DbcDatabase::new());
-        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
+        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
         wait_until("job sends", || tx_count(&state, "a") > 1).await;
         let old_channel = channel(&state, "a");
 
