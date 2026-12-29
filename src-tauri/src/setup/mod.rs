@@ -109,8 +109,9 @@ pub struct Probe {
     pub platform: &'static str,
     /// Major version of macOS or Windows (Windows 11 calls itself 10), if known
     pub os_major: Option<u32>,
-    /// The computer's own architecture, as in `std::env::consts::ARCH`. It
-    /// can differ from bootCAN's when the system emulates another one.
+    /// As in `std::env::consts::ARCH`. On Windows this is the computer's own
+    /// architecture, even when it emulates bootCAN's. Elsewhere it is the one
+    /// bootCAN was built for.
     pub arch: &'static str,
     pub library: Result<LibraryInfo, LoadFailure>,
     /// Windows only. None means unknown.
@@ -377,19 +378,39 @@ fn os_major() -> Option<u32> {
 }
 
 /// An x64 build can run emulated on an ARM PC, where most ways of asking
-/// report x64. This one reports the PC itself.
+/// report x64. IsWow64Process2 reports the PC itself. It is looked up at runtime
+/// because the first Windows 10 release doesn't have it, and Windows doesn't
+/// start a program that is linked to a missing function.
 #[cfg(target_os = "windows")]
 fn native_arch() -> &'static str {
+    use windows::core::{s, w, BOOL};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::SystemInformation::{
         IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
     };
-    use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    type IsWow64Process2 =
+        unsafe extern "system" fn(HANDLE, *mut IMAGE_FILE_MACHINE, *mut IMAGE_FILE_MACHINE) -> BOOL;
+
+    // SAFETY: both names are NUL-terminated, and kernel32 is never unloaded.
+    let function = unsafe {
+        GetModuleHandleW(w!("kernel32.dll"))
+            .ok()
+            .and_then(|kernel32| GetProcAddress(kernel32, s!("IsWow64Process2")))
+    };
+    let Some(function) = function else {
+        return std::env::consts::ARCH;
+    };
+    // SAFETY: this is the documented signature of the function.
+    let is_wow64_process2: IsWow64Process2 = unsafe { std::mem::transmute(function) };
 
     let mut process = IMAGE_FILE_MACHINE::default();
     let mut native = IMAGE_FILE_MACHINE::default();
     // SAFETY: both pointers are valid, and the handle needs no closing.
-    let result = unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut native)) };
-    match (result, native) {
+    let result = unsafe { is_wow64_process2(GetCurrentProcess(), &mut process, &mut native) };
+    match (result.ok(), native) {
         (Ok(()), IMAGE_FILE_MACHINE_AMD64) => "x86_64",
         (Ok(()), IMAGE_FILE_MACHINE_ARM64) => "aarch64",
         (Ok(()), _) => "other",

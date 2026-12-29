@@ -8,7 +8,7 @@
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Oldest PCBUSB version bootCAN accepts.
@@ -100,6 +100,15 @@ pub fn accept_pcbusb_version(text: &str) -> Result<semver::Version, Rejection> {
     Ok(version)
 }
 
+/// The first copy that works.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Found<T> {
+    pub path: PathBuf,
+    pub library: T,
+    /// Copies that come before it but can't be used
+    pub skipped: Vec<(PathBuf, Rejection)>,
+}
+
 /// Opens the candidates in order until one works. Missing files are skipped
 /// silently; anything else that fails is listed with its reason.
 ///
@@ -107,7 +116,7 @@ pub fn accept_pcbusb_version(text: &str) -> Result<semver::Version, Rejection> {
 pub fn first_usable<T>(
     candidates: &[Candidate],
     mut open: impl FnMut(&Candidate) -> Result<T, Rejection>,
-) -> Result<(PathBuf, T), LoadFailure> {
+) -> Result<Found<T>, LoadFailure> {
     let mut rejected = Vec::new();
     for candidate in candidates {
         let result = match candidate.path.try_exists() {
@@ -116,7 +125,13 @@ pub fn first_usable<T>(
             Err(e) => Err(unreadable(e)),
         };
         match result {
-            Ok(library) => return Ok((candidate.path.clone(), library)),
+            Ok(library) => {
+                return Ok(Found {
+                    path: candidate.path.clone(),
+                    library,
+                    skipped: rejected,
+                })
+            }
             Err(rejection) => rejected.push((candidate.path.clone(), rejection)),
         }
     }
@@ -169,11 +184,14 @@ impl<T> Loader<T> {
 
     /// The loaded library, or a new attempt to load one. `on_new_failure` is
     /// called only when the failure differs from the previous attempt's.
+    /// `on_skipped` is called on success, for each earlier copy that can't be
+    /// used and was not part of the last failure.
     pub fn get_or_load(
         &self,
         candidates: impl FnOnce() -> Vec<Candidate>,
         open: impl FnMut(&Candidate) -> Result<T, Rejection>,
         on_new_failure: impl FnOnce(&LoadFailure),
+        mut on_skipped: impl FnMut(&Path, &Rejection),
     ) -> Result<&(PathBuf, T), LoadFailure> {
         if let Some(loaded) = self.loaded.get() {
             return Ok(loaded);
@@ -184,7 +202,13 @@ impl<T> Loader<T> {
             return Ok(loaded);
         }
         match first_usable(&candidates(), open) {
-            Ok(library) => Ok(self.loaded.get_or_init(|| library)),
+            Ok(found) => {
+                let reported = last_failure.take().map_or(vec![], |f| f.rejected);
+                for skipped in found.skipped.iter().filter(|s| !reported.contains(s)) {
+                    on_skipped(&skipped.0, &skipped.1);
+                }
+                Ok(self.loaded.get_or_init(|| (found.path, found.library)))
+            }
             Err(failure) => {
                 if last_failure.as_ref() != Some(&failure) {
                     on_new_failure(&failure);
@@ -292,7 +316,17 @@ mod tests {
                 _ => Ok(name),
             }
         });
-        assert_eq!(result, Ok((candidates[3].path.clone(), "good".to_string())));
+        assert_eq!(
+            result,
+            Ok(Found {
+                path: candidates[3].path.clone(),
+                library: "good".to_string(),
+                skipped: vec![
+                    (candidates[1].path.clone(), unusable("wrong architecture")),
+                    (candidates[2].path.clone(), too_old("0.11.0")),
+                ],
+            })
+        );
         assert_eq!(opened, ["broken", "old", "good"]);
     }
 
@@ -356,7 +390,14 @@ mod tests {
     fn retries_until_a_copy_appears_and_then_keeps_it() {
         let dir = TestDir::new();
         let loader = Loader::new();
-        let load = || loader.get_or_load(|| vec![dir.missing("library")], |_| Ok(7), |_| {});
+        let load = || {
+            loader.get_or_load(
+                || vec![dir.missing("library")],
+                |_| Ok(7),
+                |_| {},
+                |_, _| {},
+            )
+        };
         assert!(load().is_err());
         assert!(load().is_err());
 
@@ -367,6 +408,7 @@ mod tests {
             || panic!("searched again after a success"),
             |_| panic!("opened again after a success"),
             |_| {},
+            |_, _| {},
         );
         assert_eq!(again, Ok(&(installed, 7)));
     }
@@ -388,9 +430,39 @@ mod tests {
                     || vec![candidate.clone()],
                     |_| Err(unusable(reason)),
                     |failure| reported.push(failure.rejected.len()),
+                    |_, _| {},
                 );
             }
         }
         assert_eq!(reported, [0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn reports_each_skipped_copy_once() {
+        let dir = TestDir::new();
+        let loader = Loader::new();
+        let (broken, old, good) = (dir.file("broken"), dir.missing("old"), dir.missing("good"));
+        let mut failures = 0;
+        let mut skipped = Vec::new();
+        let mut load = || {
+            let _ = loader.get_or_load(
+                || vec![broken.clone(), old.clone(), good.clone()],
+                |c| match c.path.file_name().unwrap().to_str().unwrap() {
+                    "broken" => Err(unusable("wrong architecture")),
+                    "old" => Err(too_old("0.11.0")),
+                    _ => Ok(()),
+                },
+                |_| failures += 1,
+                |path, rejection| skipped.push((path.to_path_buf(), rejection.clone())),
+            );
+        };
+        load();
+        dir.file("old");
+        dir.file("good");
+        load();
+        load();
+        // The failure reported the broken copy already.
+        assert_eq!(failures, 1);
+        assert_eq!(skipped, [(old.path.clone(), too_old("0.11.0"))]);
     }
 }

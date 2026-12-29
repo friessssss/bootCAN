@@ -55,6 +55,8 @@ pub fn package_for(os_major: u32) -> Option<&'static DriverPackage> {
 
 /// Folder in the drivers folder that is used while installing.
 const STAGING: &str = ".installing";
+/// Folder in the staging folder for earlier installs, each under its version.
+const OLD: &str = "old";
 
 /// Where [`install`] puts the package's library.
 fn installed_dylib(package: &DriverPackage, drivers_dir: &Path) -> PathBuf {
@@ -71,6 +73,22 @@ pub fn install(
     package: &DriverPackage,
     drivers_dir: &Path,
 ) -> Result<PathBuf, String> {
+    install_with(archive, package, drivers_dir, |from, to| {
+        fs::rename(from, to)
+    })
+}
+
+/// [`install`] with its way of renaming folders, so that tests can make it fail.
+fn install_with(
+    archive: &Path,
+    package: &DriverPackage,
+    drivers_dir: &Path,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<PathBuf, String> {
+    let staging = drivers_dir.join(STAGING);
+    // An interrupted install may have left it behind.
+    clear_staging(&staging, drivers_dir, &rename)?;
+
     let contents =
         fs::read(archive).map_err(|e| format!("Could not read the driver package: {}", e))?;
     if sha256_hex(&contents) != package.archive_sha256 {
@@ -79,21 +97,46 @@ pub fn install(
         );
     }
 
-    let staging = drivers_dir.join(STAGING);
-    // An interrupted install may have left it behind.
-    remove_folder(&staging)?;
-    let result = install_through(&staging, &contents, package, drivers_dir);
-    if let Err(e) = remove_folder(&staging) {
+    let result = install_through(&staging, &contents, package, drivers_dir, &rename);
+    if let Err(e) = clear_staging(&staging, drivers_dir, &rename) {
         log::warn!("{}", e);
     }
     result
 }
 
+/// Puts back every earlier install that was set aside and not replaced, then
+/// removes the staging folder. If one can't be put back, the folder stays, so
+/// the next attempt can try again.
+fn clear_staging(
+    staging: &Path,
+    drivers_dir: &Path,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+    let failed = |e: io::Error| format!("Could not put the earlier driver back: {}", e);
+    match fs::read_dir(staging.join(OLD)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(failed(e)),
+        Ok(old_installs) => {
+            for old in old_installs {
+                let old = old.map_err(failed)?;
+                let target = drivers_dir.join(old.file_name());
+                if !target.try_exists().map_err(failed)? {
+                    rename(&old.path(), &target).map_err(failed)?;
+                }
+            }
+        }
+    }
+    remove_folder(staging)
+}
+
+/// The caller must clear the staging folder afterwards, which also puts the
+/// earlier install back if this fails.
 fn install_through(
     staging: &Path,
     archive: &[u8],
     package: &DriverPackage,
     drivers_dir: &Path,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> Result<PathBuf, String> {
     let new = staging.join("new");
     fs::create_dir_all(&new)
@@ -106,18 +149,17 @@ fn install_through(
     }
 
     let target = drivers_dir.join(package.version);
-    let old = staging.join("old");
-    match fs::rename(&target, &old) {
+    let old_installs = staging.join(OLD);
+    fs::create_dir_all(&old_installs)
+        .map_err(|e| format!("Could not create the folder for the driver: {}", e))?;
+    let old = old_installs.join(package.version);
+    match rename(&target, &old) {
         Err(e) if e.kind() != ErrorKind::NotFound => {
             return Err(format!("Could not replace the installed driver: {}", e));
         }
         _ => {}
     }
-    if let Err(e) = fs::rename(&new, &target) {
-        // Put the earlier install back, if there was one.
-        let _ = fs::rename(&old, &target);
-        return Err(format!("Could not install the driver: {}", e));
-    }
+    rename(&new, &target).map_err(|e| format!("Could not install the driver: {}", e))?;
     Ok(installed_dylib(package, drivers_dir))
 }
 
@@ -387,6 +429,103 @@ mod tests {
         fs::write(leftover.join("LICENSE"), "half").unwrap();
 
         assert!(fixture.install().is_ok());
+        assert_eq!(fixture.installed(), ["1.2.3"]);
+    }
+
+    /// Leaves an install as a crash between the two renames does: the earlier
+    /// one is set aside and the new one is not in place yet.
+    fn crash_between_the_renames(fixture: &Fixture) -> PathBuf {
+        let dylib = fixture.install().unwrap();
+        // Tells the earlier install from a new one.
+        fs::write(dylib.with_file_name("earlier"), "").unwrap();
+        let old = fixture.drivers_dir().join(STAGING).join(OLD);
+        fs::create_dir_all(&old).unwrap();
+        fs::rename(fixture.drivers_dir().join("1.2.3"), old.join("1.2.3")).unwrap();
+        dylib
+    }
+
+    #[test]
+    fn crash_between_the_renames_keeps_the_earlier_install() {
+        let mut fixture = Fixture::good();
+        let dylib = crash_between_the_renames(&fixture);
+        // The next attempt can't install anything itself.
+        fixture.package.dylib_sha256 = fixture.package.archive_sha256;
+        assert!(fixture.install().is_err());
+        assert_eq!(fs::read(&dylib).unwrap(), b"library");
+        assert!(dylib.with_file_name("earlier").exists());
+        assert_eq!(fixture.installed(), ["1.2.3"]);
+    }
+
+    #[test]
+    fn crash_is_repaired_even_if_the_package_is_damaged_or_another_version() {
+        let mut fixture = Fixture::good();
+        let dylib = crash_between_the_renames(&fixture);
+        fixture.package.version = "2.0.0";
+        fixture.package.archive_sha256 = fixture.package.dylib_sha256;
+        assert!(fixture.install().is_err());
+        assert!(dylib.with_file_name("earlier").exists());
+        assert_eq!(fixture.installed(), ["1.2.3"]);
+    }
+
+    #[test]
+    fn install_after_a_crash_replaces_the_earlier_one() {
+        let fixture = Fixture::good();
+        let dylib = crash_between_the_renames(&fixture);
+        assert_eq!(fixture.install(), Ok(dylib.clone()));
+        assert!(!dylib.with_file_name("earlier").exists());
+        assert_eq!(fixture.installed(), ["1.2.3"]);
+    }
+
+    #[test]
+    fn failed_rollback_keeps_the_earlier_install_for_the_next_attempt() {
+        let mut fixture = Fixture::good();
+        let dylib = fixture.install().unwrap();
+        fs::write(dylib.with_file_name("earlier"), "").unwrap();
+        let target = fixture.drivers_dir().join("1.2.3");
+        let blocked = |from: &Path, to: &Path| {
+            if to == target {
+                return Err(io::Error::from(ErrorKind::PermissionDenied));
+            }
+            fs::rename(from, to)
+        };
+        // The second attempt can't restore it either, and must not go on.
+        for _ in 0..2 {
+            let result = install_with(
+                &fixture.archive,
+                &fixture.package,
+                &fixture.drivers_dir(),
+                blocked,
+            );
+            assert!(result.is_err());
+            assert!(!target.exists());
+        }
+
+        fixture.package.dylib_sha256 = fixture.package.archive_sha256;
+        assert!(fixture.install().is_err());
+        assert_eq!(fs::read(&dylib).unwrap(), b"library");
+        assert!(dylib.with_file_name("earlier").exists());
+        assert_eq!(fixture.installed(), ["1.2.3"]);
+    }
+
+    #[test]
+    fn failed_rename_puts_the_earlier_install_back() {
+        let fixture = Fixture::good();
+        let dylib = fixture.install().unwrap();
+        fs::write(dylib.with_file_name("earlier"), "").unwrap();
+        let new_is_blocked = |from: &Path, to: &Path| {
+            if from.ends_with("new") {
+                return Err(io::Error::from(ErrorKind::PermissionDenied));
+            }
+            fs::rename(from, to)
+        };
+        let result = install_with(
+            &fixture.archive,
+            &fixture.package,
+            &fixture.drivers_dir(),
+            new_is_blocked,
+        );
+        assert!(result.is_err());
+        assert!(dylib.with_file_name("earlier").exists());
         assert_eq!(fixture.installed(), ["1.2.3"]);
     }
 

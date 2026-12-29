@@ -61,7 +61,7 @@ A modern, cross-platform CAN/CAN FD network monitoring and analysis tool built w
 ## Prerequisites
 
 ### All Platforms
-- [Node.js](https://nodejs.org/) 22.12+ and pnpm
+- [Node.js](https://nodejs.org/) 22.12+, which includes npm
 - [Rust](https://rustup.rs/) 1.101, installed automatically by rustup
 
 ### Linux (SocketCAN)
@@ -81,8 +81,9 @@ launch, click **Install driver**. This needs no password, restart or internet co
 driver goes into bootCAN's own folder,
 `~/Library/Application Support/com.bootcan.app/drivers/pcbusb/`.
 
-If you already have PCBUSB 0.12.2 or newer in `/usr/local/lib/` or `/opt/homebrew/lib/`, bootCAN
-uses that copy and never changes it. To install it there yourself:
+bootCAN uses its own copy of the driver if one is installed. Otherwise it uses PCBUSB 0.12.2 or
+newer from `/usr/local/lib/` or `/opt/homebrew/lib/`. It never changes the copies there. To install
+one there yourself:
 1. From https://github.com/mac-can/PCBUSB-Library/releases, download
    `macOS_Library_for_PCANUSB_*.tar.gz` for your macOS version: 0.13.1 for macOS 15 or later, 0.13
    for macOS 12 to 14. Do not take the `OS_X_` package, which is Intel only
@@ -107,13 +108,13 @@ git clone <repository-url>
 cd bootCAN
 
 # Install frontend dependencies
-pnpm install
+npm install
 
 # Run in development mode
-pnpm tauri dev
+npm run tauri dev
 
 # Build for production
-pnpm tauri build
+npm run tauri build
 ```
 
 ## Project Structure
@@ -241,8 +242,8 @@ bootCAN/
 cd src-tauri
 cargo test
 
-# Frontend linting
-pnpm lint
+# Frontend tests
+npm test
 ```
 
 ### Building for Release

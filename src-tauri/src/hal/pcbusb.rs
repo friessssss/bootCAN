@@ -49,6 +49,7 @@ pub const PCAN_ERROR_INITIALIZE: u32 = 0x4000000;
 pub const PCAN_DEVICE_ID: u8 = 0x01;
 pub const PCAN_RECEIVE_EVENT: u8 = 0x03;
 pub const PCAN_API_VERSION: u8 = 0x05;
+#[cfg(target_os = "macos")]
 pub const PCAN_CHANNEL_VERSION: u8 = 0x06;
 pub const PCAN_CHANNEL_CONDITION: u8 = 0x0D;
 pub const PCAN_HARDWARE_NAME: u8 = 0x0E;
@@ -308,6 +309,7 @@ impl PcbusbApi {
                 Ok(api)
             },
             |failure| log::warn!("{}. {}", failure, INSTALL_HINT),
+            |path, rejection| log::warn!("Skipped PCAN library {}: {}", path.display(), rejection),
         )
     }
 
