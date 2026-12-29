@@ -47,7 +47,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJEMUMzQjk0MDRDQTUwRDEKUldUUlVNb0VsRHNjdldkdEl5d25lOHJoUE9mSnpBQ0FzcXdpZVRmUmNtUzVPczc4YkdVSnJCKzgK",
       "requireSignedVersion": true,
       "endpoints": ["https://github.com/friessssss/bootCAN/releases/latest/download/latest.json"],
       "windows": {
