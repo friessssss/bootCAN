@@ -5,6 +5,8 @@
 //! the rules can be tested without a driver or an adapter. Nothing here opens
 //! a CAN channel.
 
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod usb;
 
 use crate::core::settings;
@@ -431,6 +433,34 @@ pub async fn finish_setup(app: AppHandle) -> Result<(), String> {
     })
 }
 
+/// Install the driver. Whether it works afterwards is for `get_setup_status`
+/// to say.
+#[tauri::command]
+pub async fn install_driver(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+    let _installing = begin_install(&state)?;
+    install_for_this_system(app).await
+}
+
+/// Only one install at a time: the lock must be held until it is over.
+fn begin_install(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+    state
+        .driver_install
+        .try_lock()
+        .map_err(|_| "The driver is already being installed.".to_string())
+}
+
+#[cfg(target_os = "macos")]
+async fn install_for_this_system(app: AppHandle) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || macos::install_bundled(&app))
+        .await
+        .map_err(|e| format!("Could not install the driver: {}", e))?
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn install_for_this_system(_app: AppHandle) -> Result<(), String> {
+    Err("bootCAN can't install the driver on this system yet.".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,6 +642,15 @@ mod tests {
             ..windows(NEWEST_KNOWN_DRIVER)
         };
         assert!(!evaluate(&probe).adapter.first_channel_only);
+    }
+
+    #[test]
+    fn only_one_install_at_a_time() {
+        let state = AppState::default();
+        let first = begin_install(&state).unwrap();
+        assert!(begin_install(&state).is_err());
+        drop(first);
+        assert!(begin_install(&state).is_ok());
     }
 
     #[test]

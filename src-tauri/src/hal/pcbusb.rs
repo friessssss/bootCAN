@@ -159,7 +159,6 @@ static OWN_COPY: OnceLock<Candidate> = OnceLock::new();
 /// the fingerprint it must have. It is then tried before any other copy. Call
 /// once at startup, before the first load; the file may appear later.
 #[cfg(target_os = "macos")]
-#[allow(dead_code)] // Not called until bootCAN can install its own copy.
 pub fn set_own_copy(path: PathBuf, sha256: &'static str) {
     let candidate = Candidate {
         path,

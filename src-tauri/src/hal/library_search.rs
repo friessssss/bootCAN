@@ -134,17 +134,21 @@ fn check_fingerprint(candidate: &Candidate) -> Result<(), Rejection> {
         return Ok(());
     };
     let contents = std::fs::read(&candidate.path).map_err(unreadable)?;
-    let actual: String = Sha256::digest(&contents)
-        .iter()
-        .map(|byte| format!("{:02x}", byte))
-        .collect();
-    if actual.eq_ignore_ascii_case(expected) {
+    if sha256_hex(&contents).eq_ignore_ascii_case(expected) {
         Ok(())
     } else {
         Err(Rejection::Unusable {
             reason: "the file is damaged or was changed (wrong fingerprint)".to_string(),
         })
     }
+}
+
+/// SHA-256 fingerprint as lowercase hex.
+pub fn sha256_hex(contents: &[u8]) -> String {
+    Sha256::digest(contents)
+        .iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect()
 }
 
 /// Loads a library once and keeps it. Failures are not kept, so a library

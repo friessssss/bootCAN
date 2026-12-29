@@ -12,7 +12,7 @@ use core::trace_buffer::TraceRecorder;
 use core::trace_logger::TraceLogger;
 use core::trace_player::TracePlayer;
 use parking_lot::{Mutex, RwLock};
-use setup::{finish_setup, get_setup_status};
+use setup::{finish_setup, get_setup_status, install_driver};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::Arc;
@@ -60,6 +60,8 @@ pub struct AppState {
     pub playback_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// The driver installer asked for a restart of the computer
     pub driver_restart_required: Arc<AtomicBool>,
+    /// Held while a driver is being installed
+    pub driver_install: Arc<TokioMutex<()>>,
 }
 
 impl Default for AppState {
@@ -78,6 +80,7 @@ impl Default for AppState {
             channel_tasks: Arc::new(Mutex::new(HashMap::new())),
             playback_task: Arc::new(Mutex::new(None)),
             driver_restart_required: Arc::new(AtomicBool::new(false)),
+            driver_install: Arc::new(TokioMutex::new(())),
         }
     }
 }
@@ -158,6 +161,9 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             use tauri::Manager;
+            // Before anything looks for the library.
+            #[cfg(target_os = "macos")]
+            setup::macos::use_own_copy(app.handle());
             spawn_hotplug_watcher(app.handle().clone());
             let batcher = app.state::<AppState>().frame_batcher.clone();
             spawn_batch_flusher(app.handle().clone(), batcher);
@@ -206,6 +212,7 @@ pub fn run() {
             reset_session,
             get_setup_status,
             finish_setup,
+            install_driver,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

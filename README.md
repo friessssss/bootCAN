@@ -76,18 +76,24 @@ sudo ip link set up vcan0
 ```
 
 ### macOS (PCAN-USB)
-Install the MacCAN PCBUSB library (user-space driver for PCAN-USB interfaces):
+bootCAN needs macOS 12 or later and comes with the driver, UV Software's PCBUSB library. On first
+launch, click **Install driver**. This needs no password, restart or internet connection. The
+driver goes into bootCAN's own folder,
+`~/Library/Application Support/com.bootcan.app/drivers/pcbusb/`.
+
+If you already have PCBUSB 0.12.2 or newer in `/usr/local/lib/` or `/opt/homebrew/lib/`, bootCAN
+uses that copy and never changes it. To install it there yourself:
 1. From https://github.com/mac-can/PCBUSB-Library/releases, download
    `macOS_Library_for_PCANUSB_*.tar.gz` for your macOS version: 0.13.1 for macOS 15 or later, 0.13
    for macOS 12 to 14. Do not take the `OS_X_` package, which is Intel only
-2. Unpack it, then in the folder that holds `libPCBUSB.<version>.dylib` run this, with the real
-   version number in place of `<version>` (the app also checks `/opt/homebrew/lib/`):
+2. Unpack it, then in the `PCBUSB` folder run this, with the real version number in place of
+   `<version>`:
 
    ```bash
    sudo mkdir -p /usr/local/lib && sudo cp libPCBUSB.<version>.dylib /usr/local/lib/libPCBUSB.dylib
    ```
 
-The app loads the library at runtime — it runs fine without it (virtual CAN only) and
+The app loads the library at runtime. It runs fine without it (virtual CAN only) and
 shows attached PCAN-USB devices automatically once the library and device are present.
 
 ### Windows (PCAN)
@@ -283,7 +289,7 @@ For best results, build Windows releases on a Windows machine or use CI/CD.
 | Virtual CAN | All | ✅ Full support |
 | SocketCAN | Linux | ✅ Full support |
 | PCAN USB | Windows | ⚠️ Untested (requires PCAN-Basic; polling receive) |
-| PCAN USB | macOS | ✅ Full support (requires PCBUSB) |
+| PCAN USB | macOS | ✅ Full support (driver included) |
 
 ## File Format Support
 
@@ -297,7 +303,8 @@ For best results, build Windows releases on a Windows machine or use CI/CD.
 
 ## License
 
-MIT License - see LICENSE file for details.
+MIT License - see [LICENSE](LICENSE) for details. The CAN drivers are not part of bootCAN and have
+their own licenses - see [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ## Roadmap
 
