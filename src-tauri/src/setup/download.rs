@@ -24,6 +24,8 @@ pub enum DownloadError {
     Status(u16),
     #[error("The download failed. Check the internet connection and try again. ({0})")]
     Network(String),
+    #[error("The download is larger than expected, so it was stopped.")]
+    TooLarge,
     #[error("Could not save the download: {0}")]
     File(#[from] io::Error),
 }
@@ -44,11 +46,13 @@ impl From<reqwest::Error> for DownloadError {
 
 /// Downloads `url` to `dest`. Every address on the way has to be `allowed`.
 /// `dest` only appears once the download is complete. `progress` gets the bytes
-/// received so far and the total, if the website tells it.
+/// received so far and the total, if the website tells it. More than `max_size`
+/// bytes are an error, as soon as they are announced or received.
 pub async fn fetch(
     url: &str,
     allowed: fn(&Url) -> bool,
     dest: &Path,
+    max_size: u64,
     progress: impl Fn(u64, Option<u64>),
     cancel: watch::Receiver<bool>,
 ) -> Result<(), DownloadError> {
@@ -56,7 +60,7 @@ pub async fn fetch(
     let result = tokio::select! {
         biased;
         _ = cancelled(cancel) => Err(DownloadError::Cancelled),
-        result = download(url, allowed, &part, progress) => result,
+        result = download(url, allowed, &part, max_size, progress) => result,
     };
     let result = result.and_then(|()| Ok(fs::rename(&part, dest)?));
     if result.is_err() {
@@ -82,6 +86,7 @@ async fn download(
     url: &str,
     allowed: fn(&Url) -> bool,
     dest: &Path,
+    max_size: u64,
     progress: impl Fn(u64, Option<u64>),
 ) -> Result<(), DownloadError> {
     let url = Url::parse(url).map_err(|_| DownloadError::NotAllowed)?;
@@ -108,13 +113,19 @@ async fn download(
         return Err(DownloadError::Status(response.status().as_u16()));
     }
     let total = response.content_length();
+    if total.is_some_and(|total| total > max_size) {
+        return Err(DownloadError::TooLarge);
+    }
     let mut file = File::create(dest)?;
     let mut received = 0;
     progress(received, total);
     let mut last_progress = Instant::now();
     while let Some(chunk) = response.chunk().await? {
-        file.write_all(&chunk)?;
         received += chunk.len() as u64;
+        if received > max_size {
+            return Err(DownloadError::TooLarge);
+        }
+        file.write_all(&chunk)?;
         if last_progress.elapsed() >= PROGRESS_INTERVAL {
             progress(received, total);
             last_progress = Instant::now();
@@ -135,6 +146,10 @@ pub mod test_server {
     #[derive(Clone)]
     pub enum Reply {
         File(Vec<u8>),
+        /// Sends everything without saying how much it is.
+        Unannounced(Vec<u8>),
+        /// Says it is this large, then sends nothing.
+        Announce(u64),
         /// Sends half, then closes the connection.
         CutOff(Vec<u8>),
         /// Sends half, then nothing more.
@@ -164,6 +179,8 @@ pub mod test_server {
                         Reply::File(body) | Reply::CutOff(body) | Reply::Stall(body) => {
                             format!("200 OK\r\nContent-Length: {}", body.len())
                         }
+                        Reply::Unannounced(_) => "200 OK".to_string(),
+                        Reply::Announce(size) => format!("200 OK\r\nContent-Length: {}", size),
                         Reply::Redirect(to) => {
                             format!("302 Found\r\nLocation: {}\r\nContent-Length: 0", to)
                         }
@@ -173,7 +190,7 @@ pub mod test_server {
                     // The client may have gone away already.
                     let _ = stream.write_all(head.as_bytes()).await;
                     match reply {
-                        Reply::File(body) => {
+                        Reply::File(body) | Reply::Unannounced(body) => {
                             let _ = stream.write_all(&body).await;
                         }
                         Reply::CutOff(body) => {
@@ -183,6 +200,7 @@ pub mod test_server {
                             let _ = stream.write_all(&body[..body.len() / 2]).await;
                             std::future::pending::<()>().await;
                         }
+                        Reply::Announce(_) => std::future::pending::<()>().await,
                         Reply::Redirect(_) | Reply::NotFound => {}
                     }
                 });
@@ -206,6 +224,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 
+    /// Exactly the size of `body`
+    const MAX_SIZE: u64 = 300_000;
+
     struct Target {
         dir: TempDir,
         dest: PathBuf,
@@ -224,7 +245,7 @@ mod tests {
 
         async fn fetch(&self, url: &str) -> Result<(), DownloadError> {
             let (_cancel, cancelled) = watch::channel(false);
-            fetch(url, allowed, &self.dest, |_, _| {}, cancelled).await
+            fetch(url, allowed, &self.dest, MAX_SIZE, |_, _| {}, cancelled).await
         }
     }
 
@@ -246,6 +267,7 @@ mod tests {
             &format!("{}/quick", url),
             allowed,
             &target.dest,
+            MAX_SIZE,
             |received, total| progress.lock().push((received, total)),
             cancelled,
         )
@@ -278,12 +300,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stops_at_the_size_limit() {
+        let too_much = || [body(), vec![0]].concat();
+        let url = start(move |path| match path {
+            "/announced" => Reply::Announce(MAX_SIZE + 1),
+            "/received" => Reply::Unannounced(too_much()),
+            _ => Reply::Unannounced(body()),
+        })
+        .await;
+        let target = Target::new();
+        for path in ["announced", "received"] {
+            let url = format!("{}/{}", url, path);
+            let fetching = target.fetch(&url);
+            // Without waiting for what was announced
+            let result = tokio::time::timeout(Duration::from_secs(10), fetching).await;
+            let error = result.expect(path).unwrap_err();
+            assert!(matches!(error, DownloadError::TooLarge), "{:?}", error);
+            assert!(error.to_string().contains("larger than expected"));
+            assert!(target.is_empty());
+        }
+
+        target.fetch(&url).await.unwrap();
+        assert_eq!(fs::read(&target.dest).unwrap(), body());
+    }
+
+    #[tokio::test]
     async fn cancel_leaves_nothing() {
         let url = start(|_| Reply::Stall(body())).await;
         let target = Target::new();
         let (cancel, cancelled) = watch::channel(false);
         let (result, ()) = tokio::join!(
-            fetch(&url, allowed, &target.dest, |_, _| {}, cancelled),
+            fetch(&url, allowed, &target.dest, MAX_SIZE, |_, _| {}, cancelled),
             async {
                 while target.is_empty() {
                     tokio::time::sleep(Duration::from_millis(5)).await;

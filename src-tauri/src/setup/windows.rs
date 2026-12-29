@@ -5,6 +5,9 @@
 //! Windows are behind [`System`], so that everything else can be tested
 //! anywhere.
 
+#[cfg(target_os = "windows")]
+mod native;
+
 use super::download::{fetch, DownloadError};
 use super::{DriverInstall, DriverState, InstallAction, InstallResult, SetupStatus};
 use crate::AppState;
@@ -33,10 +36,14 @@ const DOWNLOAD_URL: &str = "https://www.peak-system.com/quick/DrvSetup";
 const DOWNLOAD_HOST: &str = "www.peak-system.com";
 const INSTALLER_NAME: &str = "PeakOemDrv.exe";
 /// The whole download was about 182 MB in December 2026.
+const MAX_DOWNLOAD_SIZE: u64 = 400 * 1000 * 1000;
 const MAX_INSTALLER_SIZE: u64 = 512 * 1024 * 1024;
-/// Installs only the driver and PCANBasic, and never restarts the PC.
+/// Installs the driver and PCANBasic, and never restarts the PC. F_DRIVERS
+/// includes PCAN-View, as section 6.3 of PEAK's command line manual says.
 #[cfg(target_os = "windows")]
 const INSTALLER_ARGUMENTS: &str = "/exenoui /passive /norestart ADDLOCAL=F_DRIVERS,F_PCANBASIC";
+
+const RESTART_TO_FINISH: &str = "Restart the PC to finish installing the driver.";
 
 /// How long a new driver may take until it works
 #[cfg(target_os = "windows")]
@@ -88,7 +95,8 @@ impl From<InstallPhase> for InstallProgress {
 pub trait System: Send + Sync + 'static {
     fn status(&self) -> SetupStatus;
     /// The organization that signed the open file `installer`, which is at
-    /// `path`. An error means that Windows doesn't trust the signature.
+    /// `path`. An error means that Windows doesn't trust the signature, or
+    /// couldn't check it.
     fn signer(&self, installer: &File, path: &Path) -> Result<String, String>;
     /// Runs the installer as administrator and waits for it to end.
     fn run(&self, installer: &Path) -> Result<InstallOutcome, String>;
@@ -99,6 +107,34 @@ enum Attempt {
     Ran(InstallOutcome),
     /// Not run, for this reason
     NotTrusted(String),
+}
+
+/// Why the installer was not run, from the error that Windows gave for its
+/// signature.
+///
+/// Not knowing whether the certificate was revoked says nothing against it, but
+/// is no reason to run the installer either.
+fn signature_refusal(status: i32) -> String {
+    const CERT_E_REVOCATION_FAILURE: u32 = 0x800B010E;
+    const CRYPT_E_NO_REVOCATION_DLL: u32 = 0x80092011;
+    const CRYPT_E_NO_REVOCATION_CHECK: u32 = 0x80092012;
+    const CRYPT_E_REVOCATION_OFFLINE: u32 = 0x80092013;
+
+    match status as u32 {
+        CERT_E_REVOCATION_FAILURE
+        | CRYPT_E_NO_REVOCATION_DLL
+        | CRYPT_E_NO_REVOCATION_CHECK
+        | CRYPT_E_REVOCATION_OFFLINE => format!(
+            "Windows couldn't check the signature of the downloaded installer, so it was not \
+             run. Check the internet connection and try again. (0x{:08X})",
+            status
+        ),
+        _ => format!(
+            "Windows doesn't trust the signature of the downloaded installer, so it was not \
+             run. (0x{:08X})",
+            status
+        ),
+    }
 }
 
 /// Ignores case and the spaces around hyphens.
@@ -173,7 +209,7 @@ async fn install_steps(
     let status = current_status(&system).await?;
     if status.install_action != InstallAction::Download {
         let reason = match status.driver.state {
-            DriverState::RestartRequired => "Restart the PC to finish installing the driver.",
+            DriverState::RestartRequired => RESTART_TO_FINISH,
             _ => "The driver is already installed.",
         };
         return Err(status.driver.detail.unwrap_or_else(|| reason.to_string()));
@@ -220,7 +256,7 @@ async fn install_steps(
                 return Ok(DriverInstall {
                     result: InstallResult::RestartRequired,
                     action: InstallAction::Nothing,
-                    message: Some("Restart the PC to finish installing the driver.".to_string()),
+                    message: Some(RESTART_TO_FINISH.to_string()),
                 });
             }
             InstallOutcome::Busy => {
@@ -270,7 +306,16 @@ async fn download_and_run(
             total,
         })
     };
-    match fetch(url, allowed, &archive, on_download, cancelled).await {
+    match fetch(
+        url,
+        allowed,
+        &archive,
+        MAX_DOWNLOAD_SIZE,
+        on_download,
+        cancelled,
+    )
+    .await
+    {
         Err(DownloadError::Cancelled) => return Ok(Attempt::Ran(InstallOutcome::Cancelled)),
         result => result.map_err(|e| e.to_string())?,
     }
@@ -419,214 +464,6 @@ pub async fn install_from_peak(
         RECHECK_FOR,
     )
     .await
-}
-
-#[cfg(target_os = "windows")]
-mod native {
-    use super::super::{evaluate, probe, SetupStatus};
-    use super::{read_exit, InstallOutcome, System, INSTALLER_ARGUMENTS};
-    use crate::AppState;
-    use std::fs::File;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::path::{Path, PathBuf};
-    use tauri::{AppHandle, Manager};
-    use windows::core::{w, HSTRING, PCWSTR};
-    use windows::Win32::Foundation::{
-        ERROR_CANCELLED, HANDLE, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    };
-    use windows::Win32::Security::Cryptography::{
-        szOID_ORGANIZATION_NAME, CertGetNameStringW, CERT_NAME_ATTR_TYPE,
-    };
-    use windows::Win32::Security::WinTrust::{
-        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
-        WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
-        WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
-        WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE,
-        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-    };
-    use windows::Win32::System::Com::{
-        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-    };
-    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-    use windows::Win32::UI::Shell::{
-        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
-        SHELLEXECUTEINFOW,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    pub struct ThisPc {
-        pub app: AppHandle,
-        pub state: AppState,
-        pub config_dir: PathBuf,
-    }
-
-    impl System for ThisPc {
-        fn status(&self) -> SetupStatus {
-            evaluate(&probe(&self.state, &self.config_dir))
-        }
-
-        fn signer(&self, installer: &File, path: &Path) -> Result<String, String> {
-            verified_signer(installer, path)
-        }
-
-        fn run(&self, installer: &Path) -> Result<InstallOutcome, String> {
-            // Windows shows its question in front of this window.
-            let window = self
-                .app
-                .get_webview_window("main")
-                .and_then(|window| window.hwnd().ok())
-                .unwrap_or_default();
-            run_elevated(installer, INSTALLER_ARGUMENTS, window)
-        }
-    }
-
-    /// The organization that signed the open file `file`. An error means that
-    /// Windows doesn't trust the signature, or can't tell whether it was
-    /// revoked.
-    pub fn verified_signer(file: &File, path: &Path) -> Result<String, String> {
-        let path = HSTRING::from(path.as_os_str());
-        let mut file = WINTRUST_FILE_INFO {
-            cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
-            pcwszFilePath: PCWSTR(path.as_ptr()),
-            hFile: HANDLE(file.as_raw_handle()),
-            ..Default::default()
-        };
-        let mut data = WINTRUST_DATA {
-            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
-            dwUIChoice: WTD_UI_NONE,
-            fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
-            dwUnionChoice: WTD_CHOICE_FILE,
-            Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
-            dwStateAction: WTD_STATEACTION_VERIFY,
-            dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
-            ..Default::default()
-        };
-        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        // Stands for "no user to ask".
-        let no_window = HWND(INVALID_HANDLE_VALUE.0);
-
-        // SAFETY: `data`, and the path and file it points to, are valid and
-        // outlive both calls. The second call releases what the first one
-        // allocated, after the last use of it.
-        let (status, signer) = unsafe {
-            let status = WinVerifyTrust(no_window, &mut action, (&raw mut data).cast());
-            let signer = (status == 0)
-                .then(|| signer_organization(data.hWVTStateData))
-                .flatten();
-            data.dwStateAction = WTD_STATEACTION_CLOSE;
-            WinVerifyTrust(no_window, &mut action, (&raw mut data).cast());
-            (status, signer)
-        };
-        if status != 0 {
-            return Err(format!(
-                "Windows doesn't trust the signature of the downloaded installer, so it was \
-                 not run. (0x{:08X})",
-                status
-            ));
-        }
-        signer.ok_or_else(|| {
-            "bootCAN could not read who signed the downloaded installer, so it was not run."
-                .to_string()
-        })
-    }
-
-    /// Reads the certificate that Windows has just verified, instead of reading
-    /// the file again.
-    ///
-    /// # Safety
-    /// `state` must come from a successful WinVerifyTrust call and not be
-    /// closed yet.
-    unsafe fn signer_organization(state: HANDLE) -> Option<String> {
-        // SAFETY: each pointer is checked before use, and they all stay valid
-        // until `state` is closed.
-        unsafe {
-            let provider = WTHelperProvDataFromStateData(state);
-            if provider.is_null() {
-                return None;
-            }
-            let signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
-            if signer.is_null() {
-                return None;
-            }
-            // The first certificate of the chain is the signer's own.
-            let certificate = WTHelperGetProvCertFromChain(signer, 0);
-            if certificate.is_null() || (*certificate).pCert.is_null() {
-                return None;
-            }
-            let certificate = (*certificate).pCert;
-
-            let organization = Some(szOID_ORGANIZATION_NAME.0.cast());
-            // Both lengths include the NUL at the end.
-            let length =
-                CertGetNameStringW(certificate, CERT_NAME_ATTR_TYPE, 0, organization, None);
-            let mut name = vec![0u16; length as usize];
-            CertGetNameStringW(
-                certificate,
-                CERT_NAME_ATTR_TYPE,
-                0,
-                organization,
-                Some(&mut name),
-            );
-            name.pop();
-            String::from_utf16(&name).ok()
-        }
-    }
-
-    /// Starts `program` as administrator, for which Windows asks the user, and
-    /// waits for it to end.
-    fn run_elevated(
-        program: &Path,
-        arguments: &str,
-        window: HWND,
-    ) -> Result<InstallOutcome, String> {
-        let program = HSTRING::from(program.as_os_str());
-        let arguments = HSTRING::from(arguments);
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            hwnd: window,
-            lpVerb: w!("runas"),
-            lpFile: PCWSTR(program.as_ptr()),
-            lpParameters: PCWSTR(arguments.as_ptr()),
-            nShow: SW_SHOWNORMAL.0,
-            ..Default::default()
-        };
-
-        // SAFETY: `info` and its strings are valid during the call. COM is
-        // released on the same thread, only if it was set up here.
-        let started = unsafe {
-            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-            let started = ShellExecuteExW(&mut info);
-            if com.is_ok() {
-                CoUninitialize();
-            }
-            started
-        };
-        match started {
-            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => {
-                return Ok(InstallOutcome::Cancelled)
-            }
-            result => result.map_err(|e| format!("Could not start PEAK's installer: {}", e))?,
-        }
-        if info.hProcess.is_invalid() {
-            return Err("Could not follow PEAK's installer.".to_string());
-        }
-
-        // SAFETY: SEE_MASK_NOCLOSEPROCESS makes this handle ours to close, and
-        // it stays open until the end of the function.
-        let (_process, waited, exit) = unsafe {
-            let process = OwnedHandle::from_raw_handle(info.hProcess.0);
-            let waited = WaitForSingleObject(info.hProcess, INFINITE);
-            let mut code = 0;
-            let exit = GetExitCodeProcess(info.hProcess, &mut code).map(|()| code);
-            (process, waited, exit)
-        };
-        match exit {
-            Ok(code) if waited == WAIT_OBJECT_0 => Ok(read_exit(code as i32)),
-            Ok(_) => Err("Could not wait for PEAK's installer to end.".to_string()),
-            Err(e) => Err(format!("Could not read how PEAK's installer ended: {}", e)),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -907,6 +744,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_a_download_that_is_too_large() {
+        let url = start(|_| Reply::Announce(400_000_001)).await;
+        let (result, pc, _) = FakePc::new(InstallOutcome::Done).install(&url).await;
+        assert!(result.unwrap_err().contains("larger than expected"));
+        assert!(!pc.installer_ran());
+    }
+
+    #[test]
+    fn a_signature_that_cannot_be_checked_is_not_called_untrusted() {
+        for (status, code) in [
+            // CERT_E_REVOCATION_FAILURE
+            (0x800B010Eu32, "0x800B010E"),
+            // CRYPT_E_NO_REVOCATION_DLL, _CHECK and CRYPT_E_REVOCATION_OFFLINE
+            (0x80092011, "0x80092011"),
+            (0x80092012, "0x80092012"),
+            (0x80092013, "0x80092013"),
+        ] {
+            let reason = signature_refusal(status as i32);
+            assert!(reason.contains("couldn't check the signature"), "{reason}");
+            assert!(reason.contains("was not run"), "{reason}");
+            assert!(reason.contains(code), "{reason}");
+            assert!(!reason.contains("trust"), "{reason}");
+        }
+        for status in [
+            // TRUST_E_NOSIGNATURE, TRUST_E_BAD_DIGEST, CERT_E_UNTRUSTEDROOT
+            0x800B0100u32,
+            0x80096010,
+            0x800B0109,
+            // CERT_E_REVOKED, CRYPT_E_REVOKED
+            0x800B010C,
+            0x80092010,
+        ] {
+            let reason = signature_refusal(status as i32);
+            assert!(reason.contains("doesn't trust the signature"), "{reason}");
+            assert!(reason.contains("was not run"), "{reason}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_check_afterwards_decides() {
         let url = peak_server().await;
         // The installer reports success, but the driver doesn't work.
@@ -914,7 +790,13 @@ mod tests {
             installs: false,
             ..FakePc::new(InstallOutcome::Done)
         };
-        assert!(pc.install(&url).await.0.is_err());
+        let (result, pc, _) = pc.install(&url).await;
+        assert_eq!(
+            result.unwrap_err(),
+            "PEAK's installer finished, but the driver doesn't work yet. Restart the PC, \
+             then check again."
+        );
+        assert!(pc.installer_ran());
 
         // The installer reports a failure, but the driver works.
         let pc = FakePc {
