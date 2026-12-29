@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { ConnectionStatus, Net, TransmitRow } from "../types/can";
+import type {
+  BusStats,
+  ConnectionStatus,
+  MonitorEntry,
+  Net,
+  PlotSignal,
+  TransmitRow,
+} from "../types/can";
+import type { ProjectFile, ProjectNet } from "../types/project";
 
 const { invoke, listeners } = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
@@ -222,4 +230,182 @@ test("a job that ended before its start was answered is not shown as running", a
   await starting;
   expect(rowById("r1")!.paused).toBe(true);
   expect(rowById("r1")!.backendJobId).toBeUndefined();
+});
+
+// --- Projects and notices ---
+
+const TOO_NEW =
+  "This project was saved by a newer version of bootCAN (file version 3.0). Update bootCAN to open it.";
+
+function projectNet(id: string, symbolFilePath: string | null = null): ProjectNet {
+  return { id, name: id, bitrate: 250000, assignedDeviceId: "vcan1", symbolFilePath, comment: null };
+}
+
+function projectFile(overrides: Partial<ProjectFile> = {}): ProjectFile {
+  return {
+    version: "2.0",
+    nets: [projectNet("n1", "/n1.sym"), projectNet("n2", "/n2.dbc")],
+    filters: [{ data: { type: "idExact", idExact: 5 } }],
+    transmitRows: [
+      {
+        id: "p1",
+        name: "p1",
+        comment: "",
+        netId: "n1",
+        canId: 1,
+        isExtended: false,
+        isRemote: false,
+        dlc: 1,
+        data: [1],
+        cycleMs: 10,
+        signalValues: null,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+/** Answers commands by name; an Error is thrown as the plain text Tauri gives. */
+function answer(replies: Record<string, unknown>) {
+  invoke.mockImplementation(async (name) => {
+    const reply = replies[name];
+    if (reply instanceof Error) throw reply.message;
+    return reply;
+  });
+}
+
+/** An online session with something in every part a new project replaces. */
+function fillSession() {
+  const signal = { channelId: "a", messageId: 1, signalName: "s" };
+  useCanStore.setState({
+    nets: [net("a")],
+    activeNetId: "a",
+    transmitRows: [running("r1", "job1")],
+    selectedTransmitRowId: "r1",
+    selectedPlotSignals: [signal as PlotSignal],
+    plotData: new Map([["a-1-s", [{ time: 0, value: 1 }]]]),
+    monitorMessages: new Map([["a-1-rx", {} as MonitorEntry]]),
+    expandedRows: new Set(["a-1-rx"]),
+    busStats: new Map([["a", {} as BusStats]]),
+    messageNames: new Map([["a", new Map([[1, "One"]])]]),
+    playbackState: "playing",
+  });
+}
+
+test.each([
+  ["refused", { load_project: new Error(TOO_NEW) }],
+  ["not shaped like a project", { load_project: { version: "2.0" } }],
+])("a project that is %s changes nothing", async (_, replies) => {
+  fillSession();
+  const before = store();
+  answer(replies);
+
+  await store().loadProject("/bad.bootcan");
+
+  expect(invoke.mock.calls.map(([name]) => name)).toEqual(["load_project"]);
+  const { notice, ...after } = store();
+  const { notice: _none, ...unchanged } = before;
+  for (const [key, value] of Object.entries(unchanged)) {
+    expect(after[key as keyof typeof after], key).toBe(value);
+  }
+  expect(notice?.kind).toBe("error");
+});
+
+test("a refused project shows the reason as it is", async () => {
+  answer({ load_project: new Error(TOO_NEW) });
+  await store().loadProject("/new.bootcan");
+  expect(store().notice).toEqual({ kind: "error", text: TOO_NEW });
+});
+
+test("opening a project goes offline first and starts from a clean session", async () => {
+  fillSession();
+  store().setNotice({ kind: "error", text: "old" });
+  answer({ load_project: projectFile(), get_message_names: { "1": "One" } });
+
+  await store().loadProject("/good.bootcan");
+
+  expect(invoke.mock.calls.map(([name]) => name)).toEqual([
+    "load_project",
+    "reset_session",
+    "load_dbc",
+    "get_message_names",
+    "load_dbc",
+    "get_message_names",
+  ]);
+  const s = store();
+  expect(s.nets).toMatchObject([
+    { id: "n1", bitrate: 250000, symbolFilePath: "/n1.sym", connectionStatus: "disconnected" },
+    { id: "n2", bitrate: 250000, symbolFilePath: "/n2.dbc", connectionStatus: "disconnected" },
+  ]);
+  expect(s.transmitRows).toMatchObject([{ id: "p1", paused: true, count: 0 }]);
+  expect(s.transmitRows[0].backendJobId).toBeUndefined();
+  expect(s.filters).toEqual([{ type: "idExact", idExact: 5 }]);
+  expect(s.activeNetId).toBe("n1");
+  expect(s.selectedTransmitRowId).toBeNull();
+  expect([...s.messageNames.keys()]).toEqual(["n1", "n2"]);
+  expect(s.selectedPlotSignals).toEqual([]);
+  for (const part of [s.plotData, s.monitorMessages, s.busStats, s.expandedRows]) {
+    expect(part.size).toBe(0);
+  }
+  expect(s.playbackState).toBe("stopped");
+  expect(s.notice).toBeNull();
+});
+
+test("the old session stays until the backend is offline", async () => {
+  fillSession();
+  const before = store();
+  answer({ load_project: projectFile(), reset_session: new Error("busy") });
+  await store().loadProject("/good.bootcan");
+  expect(store().nets).toBe(before.nets);
+  expect(store().transmitRows).toBe(before.transmitRows);
+  expect(callsTo("load_dbc")).toEqual([]);
+  expect(store().notice).toEqual({ kind: "error", text: "Couldn't open the project: busy" });
+});
+
+test("a project opens without the symbol files that fail, and names each one", async () => {
+  answer({ load_project: projectFile(), load_dbc: new Error("no such file") });
+  await store().loadProject("/good.bootcan");
+  expect(store().nets.map((n) => n.symbolFilePath)).toEqual([null, null]);
+  expect(store().notice?.kind).toBe("error");
+  expect(store().notice?.text).toContain("n1.sym for n1: no such file");
+  expect(store().notice?.text).toContain("n2.dbc for n2: no such file");
+});
+
+test("a failed save shows a notice that the next good save removes", async () => {
+  answer({ save_project: new Error("disk full") });
+  await store().saveProject("/p.bootcan");
+  expect(store().notice).toEqual({
+    kind: "error",
+    text: "Couldn't save the project: disk full",
+  });
+  answer({});
+  await store().saveProject("/p.bootcan");
+  expect(store().notice).toBeNull();
+});
+
+test("a failed connect shows a notice that connecting that net removes", async () => {
+  useCanStore.setState({ nets: [net("a", "disconnected"), net("b", "disconnected")] });
+  answer({ connect_channel: new Error("no driver") });
+  await store().connectNet("a");
+  const failure = { kind: "error", text: "Couldn't connect a: no driver" };
+  expect(store().notice).toEqual(failure);
+  expect(store().nets[0].connectionStatus).toBe("error");
+
+  answer({});
+  await store().connectNet("b");
+  expect(store().notice).toEqual(failure);
+  await store().connectNet("a");
+  expect(store().notice).toBeNull();
+});
+
+test("a symbol file that can't be attached shows a notice and keeps the net", async () => {
+  useCanStore.setState({ nets: [net("a")] });
+  const before = store().nets;
+  answer({ load_dbc: new Error("line 3") });
+  await store().attachSymbolFile("a", "C:\\cans\\a.sym");
+  expect(store().nets).toBe(before);
+  expect(store().notice).toEqual({
+    kind: "error",
+    text: "Couldn't load symbol file a.sym for a: line 3",
+  });
 });

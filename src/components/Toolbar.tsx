@@ -20,7 +20,7 @@ const EXPORT_FORMATS: { id: ExportFormat; label: string }[] = [
 ];
 
 export function Toolbar() {
-  const { isPaused, togglePause, clearMessages, viewMode, setViewMode, isRecording, toggleRecording, exportTrace, traceFrameCount, playbackFrameCount, saveProject, loadProject, viewTab, setViewTab } =
+  const { isPaused, togglePause, clearMessages, viewMode, setViewMode, isRecording, toggleRecording, exportTrace, traceFrameCount, playbackFrameCount, saveProject, loadProject, setNotice, viewTab, setViewTab } =
     useCanStore();
   const anyConnected = useAnyConnected();
   const [exportFormat, setExportFormat] = useState<ExportFormat>("mcap");
@@ -59,7 +59,7 @@ export function Toolbar() {
         await saveProject(filePath);
       }
     } catch (error) {
-      console.error("Failed to save project:", error);
+      setNotice({ kind: "error", text: `Couldn't open the save dialog: ${error}` });
     }
   };
 
@@ -78,7 +78,7 @@ export function Toolbar() {
         await loadProject(filePath);
       }
     } catch (error) {
-      console.error("Failed to load project:", error);
+      setNotice({ kind: "error", text: `Couldn't open the file dialog: ${error}` });
     }
   };
 

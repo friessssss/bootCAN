@@ -29,7 +29,15 @@ export type {
   TransmitRow,
 } from "../types/can";
 
+/** Message shown under the toolbar until dismissed. */
+export interface Notice {
+  kind: "error" | "info";
+  text: string;
+}
+
 interface CanState {
+  notice: Notice | null;
+
   // Detected hardware / virtual interfaces (auto-updated on hot-plug)
   availableInterfaces: InterfaceInfo[];
 
@@ -93,6 +101,7 @@ interface CanState {
 
   // --- Actions ---
   initializeBackend: () => Promise<void>;
+  setNotice: (notice: Notice | null) => void;
 
   // Messages
   clearMessages: () => Promise<void>;
@@ -123,7 +132,9 @@ interface CanState {
   setActiveNet: (id: string) => void;
   connectNet: (id: string) => Promise<void>;
   disconnectNet: (id: string) => Promise<void>;
+  /** Throws if the file can't be used; `attachSymbolFile` shows a notice instead. */
   loadSymbolFile: (netId: string, filePath: string) => Promise<void>;
+  attachSymbolFile: (netId: string, filePath: string) => Promise<void>;
   removeSymbolFile: (netId: string) => void;
 
   // Transmit
@@ -220,6 +231,21 @@ function rowToFramePayload(row: TransmitRow) {
   };
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function symbolFileFailure(net: Net, filePath: string, error: unknown): string {
+  const fileName = filePath.split(/[\\/]/).pop();
+  return `Couldn't load symbol file ${fileName} for ${net.name}: ${errorText(error)}`;
+}
+
+/** Drop a notice about a failure that has since been put right. */
+function dropNotice(prefix: string) {
+  const { notice, setNotice } = useCanStore.getState();
+  if (notice?.text.startsWith(prefix)) setNotice(null);
+}
+
 async function stopJob(jobId: string) {
   try {
     await invoke("stop_periodic_transmit", { jobId });
@@ -268,6 +294,7 @@ async function startRowJob(id: string) {
 }
 
 export const useCanStore = create<CanState>((set, get) => ({
+  notice: null,
   availableInterfaces: [],
   nets: [],
   activeNetId: null,
@@ -513,6 +540,8 @@ export const useCanStore = create<CanState>((set, get) => ({
     }
   },
 
+  setNotice: (notice) => set({ notice }),
+
   clearMessages: async () => {
     if (get().playbackState !== "stopped") {
       await invoke("stop_playback");
@@ -736,6 +765,7 @@ export const useCanStore = create<CanState>((set, get) => ({
       nets: s.nets.map((n) => (n.id === id ? { ...n, connectionStatus: "connecting" } : n)),
     }));
 
+    const failure = `Couldn't connect ${net.name}: `;
     try {
       await invoke("connect_channel", {
         channelId: id,
@@ -755,12 +785,13 @@ export const useCanStore = create<CanState>((set, get) => ({
             : n
         ),
       }));
+      dropNotice(failure);
     } catch (error) {
       console.error("Failed to connect net:", error);
       set((s) => ({
         nets: s.nets.map((n) => (n.id === id ? { ...n, connectionStatus: "error" } : n)),
+        notice: { kind: "error", text: failure + errorText(error) },
       }));
-      throw error;
     }
   },
 
@@ -792,6 +823,16 @@ export const useCanStore = create<CanState>((set, get) => ({
         nets: s.nets.map((n) => (n.id === netId ? { ...n, symbolFilePath: filePath } : n)),
       };
     });
+  },
+
+  attachSymbolFile: async (netId, filePath) => {
+    const net = get().nets.find((n) => n.id === netId);
+    if (!net) return;
+    try {
+      await get().loadSymbolFile(netId, filePath);
+    } catch (error) {
+      get().setNotice({ kind: "error", text: symbolFileFailure(net, filePath, error) });
+    }
   },
 
   removeSymbolFile: (netId: string) =>
@@ -932,61 +973,91 @@ export const useCanStore = create<CanState>((set, get) => ({
       signalValues: r.signalValues ?? null,
     }));
 
-    await invoke("save_project", { filePath, nets, filters, transmitRows });
+    const failure = "Couldn't save the project: ";
+    try {
+      await invoke("save_project", { filePath, nets, filters, transmitRows });
+      dropNotice(failure);
+    } catch (error) {
+      get().setNotice({ kind: "error", text: failure + errorText(error) });
+    }
   },
 
   loadProject: async (filePath: string) => {
-    const project = await invoke<ProjectFile>("load_project", { filePath });
+    let project: ProjectFile;
+    try {
+      project = await invoke<ProjectFile>("load_project", { filePath });
+    } catch (error) {
+      get().setNotice({ kind: "error", text: errorText(error) });
+      return;
+    }
 
-    const nets: Net[] = project.nets.map((n) => ({
-      id: n.id,
-      name: n.name,
-      bitrate: n.bitrate,
-      assignedDeviceId: n.assignedDeviceId,
-      symbolFilePath: n.symbolFilePath,
-      comment: n.comment ?? undefined,
-      connectionStatus: "disconnected" as ConnectionStatus,
-    }));
+    let nets: Net[];
+    try {
+      // Build everything before going offline, so a bad file changes nothing.
+      nets = project.nets.map((n) => ({
+        id: n.id,
+        name: n.name,
+        bitrate: n.bitrate,
+        assignedDeviceId: n.assignedDeviceId,
+        symbolFilePath: n.symbolFilePath || null,
+        comment: n.comment ?? undefined,
+        connectionStatus: "disconnected" as ConnectionStatus,
+      }));
+      const transmitRows: TransmitRow[] = project.transmitRows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        comment: r.comment,
+        netId: r.netId,
+        canId: r.canId,
+        isExtended: r.isExtended,
+        isRemote: r.isRemote,
+        dlc: r.dlc,
+        data: r.data,
+        cycleMs: r.cycleMs,
+        paused: true,
+        count: 0,
+        manualCount: 0,
+        signalValues: r.signalValues ?? undefined,
+      }));
+      const filters = project.filters.map((f) => f.data);
 
-    const transmitRows: TransmitRow[] = project.transmitRows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      comment: r.comment,
-      netId: r.netId,
-      canId: r.canId,
-      isExtended: r.isExtended,
-      isRemote: r.isRemote,
-      dlc: r.dlc,
-      data: r.data,
-      cycleMs: r.cycleMs,
-      paused: true,
-      count: 0,
-      manualCount: 0,
-      signalValues: r.signalValues ?? undefined,
-    }));
-
-    set({
-      nets,
-      filters: project.filters.map((f) => f.data),
-      transmitRows,
-      activeNetId: nets.length > 0 ? nets[0].id : null,
-      messageNames: new Map(),
-    });
+      await invoke("reset_session");
+      set({
+        nets,
+        filters,
+        transmitRows,
+        activeNetId: nets.length > 0 ? nets[0].id : null,
+        selectedTransmitRowId: null,
+        messageNames: new Map(),
+        monitorMessages: new Map(),
+        expandedRows: new Set(),
+        busStats: new Map(),
+        selectedPlotSignals: [],
+        plotData: new Map(),
+        playbackState: "stopped", // going offline stops playback
+        notice: null,
+      });
+    } catch (error) {
+      get().setNotice({
+        kind: "error",
+        text: `Couldn't open the project: ${errorText(error)}`,
+      });
+      return;
+    }
 
     // Load symbol files (also updates the backend databases)
+    const failures: string[] = [];
     for (const net of nets) {
-      if (net.symbolFilePath) {
-        try {
-          await get().loadSymbolFile(net.id, net.symbolFilePath);
-        } catch (error) {
-          console.warn(`Failed to load symbol file for net ${net.name}:`, error);
-          set((s) => ({
-            nets: s.nets.map((n) =>
-              n.id === net.id ? { ...n, symbolFilePath: null } : n
-            ),
-          }));
-        }
+      if (!net.symbolFilePath) continue;
+      try {
+        await get().loadSymbolFile(net.id, net.symbolFilePath);
+      } catch (error) {
+        failures.push(symbolFileFailure(net, net.symbolFilePath, error));
+        get().removeSymbolFile(net.id);
       }
+    }
+    if (failures.length > 0) {
+      get().setNotice({ kind: "error", text: failures.join("\n") });
     }
   },
 

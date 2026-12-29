@@ -17,7 +17,7 @@
 
 use super::batcher::FrameBatcher;
 use super::bus_stats::BusStats;
-use super::channel::{Channel, ChannelConfig};
+use super::channel::{Channel, ChannelConfig, ChannelManager};
 use super::message::{CanFrame, FramePayload};
 use crate::hal::traits::BusState;
 use crate::{AppState, PeriodicJob};
@@ -258,6 +258,14 @@ pub async fn go_offline(state: &AppState, emit: &EventEmitter) -> OfflineGuard {
     OfflineGuard { _gate: gate }
 }
 
+/// Go offline, then forget every net, its symbols and frames not yet shown.
+pub async fn reset(state: &AppState, emit: &EventEmitter) {
+    let _offline = go_offline(state, emit).await;
+    state.dbc_databases.write().clear();
+    *state.channel_manager.write() = ChannelManager::new();
+    state.frame_batcher.drain();
+}
+
 /// Send on the channel. Returns the frame as shown in the message list.
 fn transmit(channel: &mut Channel, frame: CanFrame) -> Result<CanFrame, String> {
     // Get timestamp right before send
@@ -459,7 +467,8 @@ async fn receive_loop(
     log::info!("Receive loop ended for channel {}", channel_id);
 }
 
-/// Clean up after a lost device, unless the net has been reconnected since.
+/// Clean up after a lost device, unless the net has been reconnected or
+/// replaced by another project's net since.
 async fn close_failed_net(
     state: AppState,
     emit: EventEmitter,
@@ -469,7 +478,10 @@ async fn close_failed_net(
 ) {
     let guard = net_guard(&state, &channel_id);
     let _net = guard.lock().await;
-    if channel.read().last_connection() != connection {
+    let current = state.channel_manager.read().get_channel(&channel_id);
+    if !current.is_some_and(|current| Arc::ptr_eq(&current, &channel))
+        || channel.read().last_connection() != connection
+    {
         return;
     }
     if let Err(e) = close_net(&state, &emit, &channel_id).await {
@@ -528,6 +540,7 @@ async fn stats_loop(
 mod tests {
     use super::*;
     use crate::core::channel::ChannelState;
+    use crate::core::dbc::DbcDatabase;
     use crate::core::trace_player::PlaybackState;
     use crate::hal::traits::{BusState, CanFilter, CanInterface, InterfaceInfo};
     use parking_lot::Mutex;
@@ -1072,5 +1085,71 @@ mod tests {
         assert!(start_playback(&state).await.is_err());
         drop(guard);
         start_playback(&state).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_stops_a_running_job_and_forgets_the_nets() {
+        let state = AppState::default();
+        let (emit, events) = recording_emitter();
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+        state
+            .dbc_databases
+            .write()
+            .insert("a".to_string(), DbcDatabase::new());
+        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
+        wait_until("job sends", || tx_count(&state, "a") > 1).await;
+        let old_channel = channel(&state, "a");
+        let mut bus = old_channel.read().subscribe();
+
+        reset(&state, &emit).await;
+
+        assert_eq!(ended_jobs(&events), vec![job]);
+        assert!(state.periodic_jobs.read().is_empty());
+        assert!(state.channel_tasks.lock().is_empty());
+        assert!(state.dbc_databases.read().is_empty());
+        assert!(state.channel_manager.read().channels().is_empty());
+
+        // Neither frames still queued for the lists nor new ones on the bus.
+        while bus.try_recv().is_ok() {}
+        let sent = old_channel.read().stats.tx_count;
+        sleep_ms(100).await;
+        assert!(state.frame_batcher.drain().is_empty());
+        assert!(bus.try_recv().is_err());
+        assert_eq!(old_channel.read().stats.tx_count, sent);
+
+        // The next project can use the same net.
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+        sleep_ms(50).await;
+        assert_eq!(tx_count(&state, "a"), 0);
+    }
+
+    /// A net opened after a reset starts counting its connections again, so the
+    /// number alone can't tell it from the net that was lost before.
+    #[tokio::test]
+    async fn clean_up_from_before_a_reset_leaves_the_new_net_alone() {
+        let state = AppState::default();
+        let (emit, _) = recording_emitter();
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+        let old_channel = channel(&state, "a");
+        let old_connection = old_channel.read().last_connection();
+        reset(&state, &emit).await;
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            channel(&state, "a").read().last_connection(),
+            old_connection
+        );
+
+        close_failed_net(state.clone(), emit, "a".into(), old_channel, old_connection).await;
+
+        assert_eq!(channel_state(&state, "a"), ChannelState::Connected);
+        assert_eq!(task_count(&state, "a"), 2);
     }
 }

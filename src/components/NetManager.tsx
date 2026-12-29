@@ -35,7 +35,7 @@ export function NetManager() {
   const setActiveNet = useCanStore((s) => s.setActiveNet);
   const connectNet = useCanStore((s) => s.connectNet);
   const disconnectNet = useCanStore((s) => s.disconnectNet);
-  const loadSymbolFile = useCanStore((s) => s.loadSymbolFile);
+  const attachSymbolFile = useCanStore((s) => s.attachSymbolFile);
   const removeSymbolFile = useCanStore((s) => s.removeSymbolFile);
 
   const assignedIds = new Set(nets.map((n) => n.assignedDeviceId).filter(Boolean));
@@ -88,11 +88,7 @@ export function NetManager() {
               multiple: false,
             });
             if (filePath && typeof filePath === "string") {
-              try {
-                await loadSymbolFile(net.id, filePath);
-              } catch (e) {
-                console.error("Failed to load symbol file:", e);
-              }
+              await attachSymbolFile(net.id, filePath);
             }
           }}
           onRemoveSymbols={() => removeSymbolFile(net.id)}

@@ -5,6 +5,9 @@ use crate::core::channel::ChannelState;
 use crate::core::dbc::{DbcParser, DecodedSignal, SymParser};
 use crate::core::filter::FilterSet;
 use crate::core::message::{CanFrame, FramePayload};
+use crate::core::project::{
+    parse_project, ProjectFile, ProjectFilter, ProjectNet, ProjectTransmitRow, PROJECT_VERSION,
+};
 use crate::core::session::{self, EventEmitter};
 use crate::core::trace_buffer::{TraceStatus, TraceWindow, TRACE_UI_WINDOW};
 use crate::core::trace_export::{self, ExportFormat, TraceBus};
@@ -795,122 +798,6 @@ pub async fn get_all_signals(
     Ok(result)
 }
 
-/// Project file structures (version 2.0)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectNet {
-    pub id: String,
-    pub name: String,
-    pub bitrate: u32,
-    /// Device binding is kept even when the device is unplugged; the UI shows
-    /// the net as unassigned/unplugged rather than losing the association.
-    pub assigned_device_id: Option<String>,
-    pub symbol_file_path: Option<String>,
-    pub comment: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectFilter {
-    #[serde(flatten)]
-    pub data: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectTransmitRow {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub comment: String,
-    pub net_id: Option<String>,
-    pub can_id: u32,
-    pub is_extended: bool,
-    pub is_remote: bool,
-    pub dlc: u8,
-    pub data: Vec<u8>,
-    /// Cycle time in ms; 0 = manual-only.
-    pub cycle_ms: u64,
-    #[serde(default)]
-    pub signal_values: Option<std::collections::HashMap<String, f64>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectFile {
-    pub version: String,
-    pub nets: Vec<ProjectNet>,
-    pub filters: Vec<ProjectFilter>,
-    pub transmit_rows: Vec<ProjectTransmitRow>,
-}
-
-/// Version 1.0 shapes, accepted on load and migrated to 2.0.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProjectChannelV1 {
-    id: String,
-    name: String,
-    interface_id: Option<String>,
-    bitrate: u32,
-    dbc_file: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProjectTransmitJobV1 {
-    id: String,
-    frame: FramePayload,
-    interval_ms: u64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProjectFileV1 {
-    #[allow(dead_code)]
-    version: String,
-    channels: Vec<ProjectChannelV1>,
-    #[serde(default)]
-    filters: Vec<ProjectFilter>,
-    #[serde(default)]
-    transmit_jobs: Vec<ProjectTransmitJobV1>,
-}
-
-fn migrate_project_v1(v1: ProjectFileV1) -> ProjectFile {
-    ProjectFile {
-        version: "2.0".to_string(),
-        nets: v1
-            .channels
-            .into_iter()
-            .map(|ch| ProjectNet {
-                id: ch.id,
-                name: ch.name,
-                bitrate: ch.bitrate,
-                assigned_device_id: ch.interface_id,
-                symbol_file_path: ch.dbc_file,
-                comment: None,
-            })
-            .collect(),
-        filters: v1.filters,
-        transmit_rows: v1
-            .transmit_jobs
-            .into_iter()
-            .map(|job| ProjectTransmitRow {
-                id: job.id,
-                name: format!("0x{:X}", job.frame.id),
-                comment: String::new(),
-                net_id: job.frame.channel.clone(),
-                can_id: job.frame.id,
-                is_extended: job.frame.is_extended,
-                is_remote: job.frame.is_remote,
-                dlc: job.frame.dlc,
-                data: job.frame.data,
-                cycle_ms: job.interval_ms,
-                signal_values: None,
-            })
-            .collect(),
-    }
-}
-
 /// Save project to file
 #[tauri::command]
 pub async fn save_project(
@@ -920,7 +807,7 @@ pub async fn save_project(
     transmit_rows: Vec<ProjectTransmitRow>,
 ) -> Result<(), String> {
     let project = ProjectFile {
-        version: "2.0".to_string(),
+        version: PROJECT_VERSION.to_string(),
         nets,
         filters,
         transmit_rows,
@@ -935,49 +822,20 @@ pub async fn save_project(
     Ok(())
 }
 
-/// Load project from file (accepts 1.0 and 2.0 formats)
+/// Read and check a project file without changing anything. A symbol file that
+/// is missing shows up when the frontend loads it, so the user hears about it.
 #[tauri::command]
 pub async fn load_project(file_path: String) -> Result<ProjectFile, String> {
     let contents = fs::read_to_string(&file_path)
         .map_err(|e| format!("Failed to read project file: {}", e))?;
-
-    let raw: serde_json::Value = serde_json::from_str(&contents)
-        .map_err(|e| format!("Failed to parse project file: {}", e))?;
-    let version = raw.get("version").and_then(|v| v.as_str()).unwrap_or("1.0");
-
-    let project: ProjectFile = if version.starts_with("2") {
-        serde_json::from_value(raw)
-            .map_err(|e| format!("Failed to parse project file (v2): {}", e))?
-    } else {
-        let v1: ProjectFileV1 = serde_json::from_value(raw)
-            .map_err(|e| format!("Failed to parse project file (v1): {}", e))?;
-        log::info!("Migrating project file from version 1.0 to 2.0");
-        migrate_project_v1(v1)
-    };
-
-    // Validate symbol file paths still exist (device bindings are kept as-is;
-    // the UI shows unplugged devices distinctly).
-    let validated_nets: Vec<ProjectNet> = project
-        .nets
-        .into_iter()
-        .map(|mut net| {
-            if let Some(ref path) = net.symbol_file_path {
-                if !PathBuf::from(path).exists() {
-                    log::warn!("Symbol file {} not found, clearing", path);
-                    net.symbol_file_path = None;
-                }
-            }
-            net
-        })
-        .collect();
-
-    let validated_project = ProjectFile {
-        version: "2.0".to_string(),
-        nets: validated_nets,
-        filters: project.filters,
-        transmit_rows: project.transmit_rows,
-    };
-
+    let project = parse_project(&contents)?;
     log::info!("Project loaded from {}", file_path);
-    Ok(validated_project)
+    Ok(project)
+}
+
+/// Go offline and forget every net and symbol file, ready for another project
+#[tauri::command]
+pub async fn reset_session(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+    session::reset(&state, &emitter(app)).await;
+    Ok(())
 }

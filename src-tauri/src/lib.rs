@@ -195,6 +195,7 @@ pub fn run() {
             set_advanced_filter,
             save_project,
             load_project,
+            reset_session,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -4,6 +4,7 @@ import { useCanStore } from "./stores/canStore";
 import { MonitorWindow } from "./components/MonitorWindow";
 import { PlotPanel } from "./components/PlotPanel";
 import { Toolbar } from "./components/Toolbar";
+import { NoticeBar } from "./components/NoticeBar";
 import { NetManager } from "./components/NetManager";
 import { FilterPanel } from "./components/FilterPanel";
 
@@ -18,6 +19,7 @@ function App() {
   return (
     <div className="h-screen flex flex-col bg-can-bg-primary">
       <Toolbar />
+      <NoticeBar />
 
       <div className="flex-1 flex overflow-hidden">
         {/* Left sidebar: Nets & filters (Monitor tab only) */}
