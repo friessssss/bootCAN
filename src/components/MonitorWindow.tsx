@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { spaceMaySend } from "../keyboard";
 import { useCanStore } from "../stores/canStore";
 import { ReceiveList } from "./ReceiveList";
 import { TraceList } from "./TraceList";
@@ -8,7 +9,7 @@ import { Splitter } from "./Splitter";
 /**
  * PCX7-style combined window: receive list (or trace) on top, full-width
  * transmit table below, separated by a draggable splitter.
- * Spacebar sends the selected transmit row once.
+ * Spacebar sends the selected transmit row once, unless a control has the focus.
  */
 export function MonitorWindow() {
   const viewMode = useCanStore((s) => s.viewMode);
@@ -18,17 +19,8 @@ export function MonitorWindow() {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.code !== "Space") return;
-      const target = e.target as HTMLElement;
-      // Don't hijack typing or dialogs
-      if (
-        target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.tagName === "SELECT" ||
-        target.isContentEditable ||
-        document.querySelector('[role="dialog"], .fixed.inset-0')
-      ) {
-        return;
-      }
+      if (!spaceMaySend(document.activeElement as HTMLElement | null)) return;
+      if (document.querySelector('[role="dialog"], .fixed.inset-0')) return;
       if (selectedTransmitRowId) {
         e.preventDefault();
         sendTransmitRowOnce(selectedTransmitRowId);

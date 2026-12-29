@@ -23,6 +23,8 @@ const EXPORT_FORMATS: { id: ExportFormat; label: string }[] = [
   { id: "csv", label: "CSV" },
 ];
 
+export const CHECK_SETUP_ID = "check-setup";
+
 export function Toolbar() {
   const { isPaused, togglePause, clearMessages, viewMode, setViewMode, isRecording, toggleRecording, exportTrace, traceFrameCount, playbackFrameCount, saveProject, loadProject, setNotice, viewTab, setViewTab } =
     useCanStore();
@@ -230,6 +232,7 @@ export function Toolbar() {
 
       {/* Right - Setup, update & version */}
       <button
+        id={CHECK_SETUP_ID}
         onClick={openSetup}
         className="btn btn-secondary flex items-center gap-1.5 ml-auto shrink-0"
         title="Check setup: the CAN driver and adapter"

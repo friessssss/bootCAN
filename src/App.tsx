@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useCanStore } from "./stores/canStore";
 import { useSetupStore } from "./stores/setupStore";
@@ -6,7 +6,7 @@ import { useUpdateStore } from "./stores/updateStore";
 import { useApplyFilters } from "./hooks/useApplyFilters";
 import { MonitorWindow } from "./components/MonitorWindow";
 import { PlotPanel } from "./components/PlotPanel";
-import { Toolbar } from "./components/Toolbar";
+import { CHECK_SETUP_ID, Toolbar } from "./components/Toolbar";
 import { NoticeBar } from "./components/NoticeBar";
 import { NetManager } from "./components/NetManager";
 import { FilterPanel } from "./components/FilterPanel";
@@ -27,6 +27,15 @@ function App() {
     checkForUpdate();
   }, [initializeBackend, checkOnLaunch, checkForUpdate]);
   useApplyFilters();
+
+  // Leaving setup brings the keyboard back to the button that opens it.
+  const shownScreen = useRef(screen);
+  useEffect(() => {
+    if (shownScreen.current === "setup" && screen === "main") {
+      document.getElementById(CHECK_SETUP_ID)?.focus();
+    }
+    shownScreen.current = screen;
+  }, [screen]);
 
   if (screen === "starting") {
     // Normally over before the text fades in

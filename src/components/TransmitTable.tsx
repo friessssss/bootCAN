@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { TRANSMIT_LIST_ATTRIBUTE } from "../keyboard";
 import { useCanStore } from "../stores/canStore";
 import type { TransmitRow } from "../types/can";
 import { TransmitEditor } from "./TransmitEditor";
@@ -60,7 +61,12 @@ export function TransmitTable() {
         </div>
       </div>
 
-      <div className="flex-1 overflow-auto">
+      {/* Clicking a row brings the focus here, so that Space sends it. */}
+      <div
+        {...{ [TRANSMIT_LIST_ATTRIBUTE]: "" }}
+        tabIndex={0}
+        className="flex-1 overflow-auto outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-can-accent-blue"
+      >
         <table className="msg-table w-full table-fixed">
           <colgroup>
             {widths.map((w, i) => (
