@@ -1,0 +1,56 @@
+# Temporary: tries the Help menu on Windows. Publishes nothing.
+name: Test builds
+on:
+  push:
+    branches: ["test-builds/**"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.101.0
+          targets: x86_64-pc-windows-msvc
+      - run: npm ci
+      - run: npx tauri build --bundles nsis
+      - name: Use the menu
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type 'using System; using System.Runtime.InteropServices; public class M { [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f,uint x,uint y,uint d,UIntPtr e); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); }'
+          New-Item -ItemType Directory -Force shots | Out-Null
+          function Shot($name) {
+            $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $image = New-Object Drawing.Bitmap $b.Width, $b.Height
+            [Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $b.Size)
+            $image.Save("$PWD\shots\$name.png")
+          }
+          Start-Process -Wait (Get-ChildItem src-tauri\target\release\bundle\nsis\*.exe | Select-Object -First 1).FullName -ArgumentList '/S'
+          $exe = "$env:LOCALAPPDATA\bootCAN\bootcan.exe"
+          $app = Start-Process $exe -PassThru
+          Start-Sleep 15; Shot '1-first-launch'
+          # "Continue without an adapter", 20 px lower than before because of the menu
+          [M]::SetCursorPos(313, 490) | Out-Null; [M]::mouse_event(2,0,0,0,[UIntPtr]::Zero); [M]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+          Start-Sleep 4; Shot '2-main'
+          [Windows.Forms.SendKeys]::SendWait('%h'); Start-Sleep 2; Shot '3-menu'
+          [Windows.Forms.SendKeys]::SendWait('c'); Start-Sleep 4; Shot '4-from-menu'
+          Stop-Process $app -Force; Start-Sleep 3
+          $app = Start-Process $exe -PassThru
+          Start-Sleep 12; Shot '5-second-launch'
+          Stop-Process $app -Force
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: shots
+          retention-days: 7
