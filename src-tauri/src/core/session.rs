@@ -280,6 +280,9 @@ fn take_jobs(
 /// Stop every cyclic message, disconnect every net and stop playback.
 /// Cyclic messages stop at once; only then does this wait for connects and
 /// sends already in progress.
+///
+/// Emits `went-offline` when done, while nothing can start again yet: from then
+/// on every net is disconnected and playback is stopped.
 pub async fn go_offline(state: &AppState, emit: &EventEmitter) -> OfflineGuard {
     // Refuse new starts before stopping jobs, so none can slip in between.
     let request = OfflineRequest::new(state);
@@ -304,6 +307,7 @@ pub async fn go_offline(state: &AppState, emit: &EventEmitter) -> OfflineGuard {
         let _ = task.await;
     }
 
+    emit("went-offline", serde_json::Value::Null);
     OfflineGuard {
         _gate: gate,
         _request: request,
@@ -754,6 +758,41 @@ mod tests {
         let sent = (tx_count(&state, "a"), tx_count(&state, "b"));
         sleep_ms(100).await;
         assert_eq!((tx_count(&state, "a"), tx_count(&state, "b")), sent);
+    }
+
+    /// The frontend shows every net as disconnected when it hears this, so it
+    /// must not come before that is true, nor after something could reconnect.
+    #[tokio::test]
+    async fn went_offline_is_reported_once_everything_has_stopped() {
+        let state = AppState::default();
+        let (record, events) = recording_emitter();
+        let at_report = Arc::new(Mutex::new(Vec::new()));
+        let emit: EventEmitter = {
+            let (state, at_report) = (state.clone(), at_report.clone());
+            Arc::new(move |name, payload| {
+                if name == "went-offline" {
+                    at_report.lock().push((
+                        channel_state(&state, "a"),
+                        state.playback_task.lock().is_none(),
+                        enter_gate(&state).is_err(),
+                    ));
+                }
+                record(name, payload);
+            })
+        };
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+        *state.playback_task.lock() = Some(tokio::spawn(std::future::pending()));
+
+        drop(go_offline(&state, &emit).await);
+
+        assert_eq!(
+            *at_report.lock(),
+            [(ChannelState::Disconnected, true, true)]
+        );
+        let last = events.lock().last().cloned();
+        assert_eq!(last, Some(("went-offline".to_string(), ().into())));
     }
 
     #[tokio::test]

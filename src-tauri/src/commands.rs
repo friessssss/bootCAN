@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
 /// Forwards session events to the frontend.
-fn emitter(app: AppHandle) -> EventEmitter {
+pub(crate) fn emitter(app: AppHandle) -> EventEmitter {
     Arc::new(move |event, payload| {
         if let Err(e) = app.emit(event, payload) {
             log::error!("Failed to emit {}: {:?}", event, e);
@@ -223,7 +223,7 @@ fn attach_trace_recorder(state: &AppState) {
 pub async fn start_trace(state: State<'_, AppState>) -> Result<TraceStatus, String> {
     attach_trace_recorder(&state);
     let bases = channel_time_bases(&state);
-    Ok(state.trace_recorder.start(bases))
+    state.trace_recorder.start(bases)
 }
 
 /// Stop capturing. The buffer is kept so it can be viewed and exported.

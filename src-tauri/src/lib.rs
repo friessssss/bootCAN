@@ -2,6 +2,7 @@ mod commands;
 mod core;
 mod hal;
 mod setup;
+mod update;
 
 use commands::*;
 use core::batcher::FrameBatcher;
@@ -18,6 +19,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex as TokioMutex, RwLock as TokioRwLock};
 use tokio::task::JoinHandle;
+use update::{
+    check_for_update, download_update, get_update_state, install_update, take_update_notice,
+    Updates,
+};
 
 /// A running periodic transmit job.
 ///
@@ -162,7 +167,9 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
+        .manage(Updates::default())
         .setup(|app| {
             use tauri::Manager;
             // Before anything looks for the library.
@@ -218,6 +225,11 @@ pub fn run() {
             finish_setup,
             install_driver,
             cancel_driver_install,
+            check_for_update,
+            download_update,
+            install_update,
+            get_update_state,
+            take_update_notice,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

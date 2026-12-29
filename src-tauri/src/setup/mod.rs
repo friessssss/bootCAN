@@ -457,7 +457,7 @@ fn native_arch() -> &'static str {
     std::env::consts::ARCH
 }
 
-fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_config_dir()
         .map_err(|e| format!("Could not find the settings folder: {}", e))

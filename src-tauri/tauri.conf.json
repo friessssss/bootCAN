@@ -46,6 +46,13 @@
     ]
   },
   "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": ["https://github.com/friessssss/bootCAN/releases/latest/download/latest.json"],
+      "windows": {
+        "installMode": "passive"
+      }
+    },
     "shell": {
       "open": "(?:https://github\\.com/mac-can/PCBUSB-Library/blob/main/LICENSE|https://www\\.peak-system\\.com/support/(?:eula|downloads/drivers)/)"
     }
