@@ -12,6 +12,7 @@ use super::download::{fetch, DownloadError};
 use super::{DriverInstall, DriverState, InstallAction, InstallResult, SetupStatus};
 use crate::AppState;
 use reqwest::Url;
+use semver::Version;
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -23,12 +24,12 @@ use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use zip::ZipArchive;
 
-/// Organizations in the certificate that may have signed the installer.
+/// Organizations in the certificate that may have signed the installer. An
+/// installer signed by any other name is not run, and the user is sent to
+/// PEAK's website.
 ///
-/// This one was read from the certificate of PEAK's DLL. The installer's own
-/// signer must still be confirmed on a Windows PC with
-/// scripts/windows-driver-facts.ps1. Until then, an installer signed by any
-/// other name is not run, and the user is sent to PEAK's website.
+/// Read from installer 5.1.6.1223 on 2026-12-29 with
+/// scripts/windows-driver-facts.ps1.
 const PEAK_SIGNERS: [&str; 1] = ["PEAK - System Technik GmbH"];
 
 #[cfg(target_os = "windows")]
@@ -50,6 +51,28 @@ const RESTART_TO_FINISH: &str = "Restart the PC to finish installing the driver.
 #[cfg(target_os = "windows")]
 const RECHECK_FOR: Duration = Duration::from_secs(30);
 const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What PEAK's driver is called in the list of installed apps, where its
+/// version follows, as in "PEAK-Drivers 5.0.0". Read from a PC with driver
+/// 5.0.0 on 2026-12-29 with scripts/windows-driver-facts.ps1, like the service.
+const DRIVER_APP: &str = "PEAK-Drivers";
+#[cfg(target_os = "windows")]
+const DRIVER_SERVICE: &str = "PCAN_USB";
+
+/// An entry in Windows' list of installed apps
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledApp {
+    pub name: String,
+    pub version: Option<String>,
+}
+
+/// What an installed driver leaves in Windows
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverTraces {
+    pub apps: Vec<InstalledApp>,
+    /// Whether the driver's service exists
+    pub service: bool,
+}
 
 /// How PEAK's installer ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +164,49 @@ fn signature_refusal(status: i32) -> String {
     }
 }
 
+/// Whether PEAK's driver is installed on this PC, and its version. None means
+/// unknown.
+#[cfg(target_os = "windows")]
+pub fn installed_driver() -> (Option<bool>, Option<Version>) {
+    match native::driver_traces() {
+        Ok(traces) => read_traces(&traces),
+        Err(e) => {
+            log::warn!("Could not check whether the driver is installed: {}", e);
+            (None, None)
+        }
+    }
+}
+
+/// Whether PEAK's driver is installed, and its version. None means unknown.
+pub fn read_traces(traces: &DriverTraces) -> (Option<bool>, Option<Version>) {
+    let is_driver = |app: &&InstalledApp| {
+        let name = app.name.split_whitespace().next();
+        name.is_some_and(|name| name.eq_ignore_ascii_case(DRIVER_APP))
+    };
+    let mut drivers = traces.apps.iter().filter(is_driver).peekable();
+    if drivers.peek().is_some() {
+        // The same driver is listed twice, and an update could leave an old
+        // entry behind.
+        let version = drivers
+            .filter_map(|app| driver_version(app.version.as_deref()?))
+            .max();
+        return (Some(true), version);
+    }
+    // The service alone could be left over from an uninstalled driver, or
+    // belong to one that has another name in the list.
+    ((!traces.service).then_some(false), None)
+}
+
+/// PEAK's versions have four numbers, like 5.0.0.1027. The last is left out.
+fn driver_version(text: &str) -> Option<Version> {
+    let mut numbers = text.trim().split('.').map(|number| number.parse().ok());
+    Some(Version::new(
+        numbers.next()??,
+        numbers.next()??,
+        numbers.next()??,
+    ))
+}
+
 /// Ignores case and the spaces around hyphens.
 pub fn is_peak_signer(organization: &str) -> bool {
     let normalize = |name: &str| {
@@ -219,6 +285,8 @@ async fn install_steps(
         return Err(status.driver.detail.unwrap_or_else(|| reason.to_string()));
     }
 
+    let updating = status.driver.state == DriverState::UpdateRecommended;
+
     // Has a random name, and is in the user's own temporary folder.
     let folder = tempfile::Builder::new()
         .prefix("bootcan-driver-")
@@ -277,7 +345,10 @@ async fn install_steps(
     };
 
     progress(InstallPhase::Checking.into());
-    if becomes_ready(&system, recheck_for).await? {
+    // The old library stays loaded while bootCAN runs, so after a failed update
+    // it doesn't show that there still is a driver.
+    let needs_version = updating && matches!(outcome, InstallOutcome::Failed(_));
+    if becomes_ready(&system, recheck_for, needs_version).await? {
         return Ok(DriverInstall {
             result: InstallResult::Installed,
             action: InstallAction::Nothing,
@@ -400,11 +471,17 @@ fn refuse_unexpected_files(installer: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks at least once.
-async fn becomes_ready(system: &Arc<impl System>, limit: Duration) -> Result<bool, String> {
+/// Checks at least once. With `needs_version`, a driver of unknown version is
+/// not good enough.
+async fn becomes_ready(
+    system: &Arc<impl System>,
+    limit: Duration,
+    needs_version: bool,
+) -> Result<bool, String> {
     let start = Instant::now();
     loop {
-        if current_status(system).await?.driver.state == DriverState::Ready {
+        let driver = current_status(system).await?.driver;
+        if driver.state == DriverState::Ready && (driver.version.is_some() || !needs_version) {
             return Ok(true);
         }
         if start.elapsed() >= limit {
@@ -538,6 +615,9 @@ mod tests {
         /// Whether running the installer makes the driver work
         installs: bool,
         driver_works: AtomicBool,
+        /// What Windows lists, before and after the installer ran
+        traces: Mutex<DriverTraces>,
+        traces_after: DriverTraces,
         state: AppState,
         /// Pressing Cancel while the signature is checked
         cancel_while_verifying: bool,
@@ -558,12 +638,26 @@ mod tests {
                 outcome: Ok(outcome),
                 installs: outcome == InstallOutcome::Done,
                 driver_works: AtomicBool::new(false),
+                traces: Mutex::new(traces(&[], true)),
+                traces_after: traces(&[], true),
                 state: AppState::default(),
                 cancel_while_verifying: false,
                 plants: None,
                 download_folder: Mutex::default(),
                 real_folder: Mutex::new(None),
                 ran: Mutex::new(None),
+            }
+        }
+
+        /// With a working driver 5.0.0. Its library stays loaded, whatever the
+        /// installer does.
+        fn with_old_driver(outcome: InstallOutcome, traces_after: DriverTraces) -> Self {
+            Self {
+                installs: true,
+                driver_works: AtomicBool::new(true),
+                traces: Mutex::new(traces(&PC_WITH_DRIVER, true)),
+                traces_after,
+                ..Self::new(outcome)
             }
         }
 
@@ -597,6 +691,7 @@ mod tests {
 
     impl System for FakePc {
         fn status(&self) -> SetupStatus {
+            let (driver_installed, driver_version) = read_traces(&self.traces.lock());
             evaluate(&Probe {
                 platform: "windows",
                 os_major: Some(10),
@@ -609,8 +704,8 @@ mod tests {
                 } else {
                     Err(LoadFailure { rejected: vec![] })
                 },
-                driver_installed: None,
-                driver_version: None,
+                driver_installed,
+                driver_version,
                 usb_adapters: vec![],
                 interfaces: vec![],
                 own_interfaces: vec![],
@@ -650,6 +745,7 @@ mod tests {
                 cancel_install(&self.state),
             ));
             self.driver_works.store(self.installs, Ordering::Relaxed);
+            *self.traces.lock() = self.traces_after.clone();
             self.outcome.clone()
         }
     }
@@ -669,6 +765,142 @@ mod tests {
 
     async fn peak_server() -> String {
         start(|_| Reply::File(driver_zip())).await
+    }
+
+    fn traces(apps: &[(&str, &str)], service: bool) -> DriverTraces {
+        let apps = apps.iter().map(|(name, version)| InstalledApp {
+            name: name.to_string(),
+            version: (!version.is_empty()).then(|| version.to_string()),
+        });
+        DriverTraces {
+            apps: apps.collect(),
+            service,
+        }
+    }
+
+    /// From the report of a real PC, 2026-12-29
+    const PC_WITH_DRIVER: [(&str, &str); 5] = [
+        ("PEAK-Drivers 5.0.0", "5.0.0.1027"),
+        ("PCAN-Explorer 6", "6.8.1.2945"),
+        ("PCAN-Explorer 7", "7.2.0.2311"),
+        ("PEAK-Drivers 5.0.0", "5.0.0.1027"),
+        ("PCAN-LIN CT", "3.1.0.167"),
+    ];
+
+    #[test]
+    fn finds_the_installed_driver() {
+        assert_eq!(
+            read_traces(&traces(&PC_WITH_DRIVER, true)),
+            (Some(true), Some(Version::new(5, 0, 0)))
+        );
+        // The rest of the name can change, and the version can be unreadable.
+        for (name, version, expected) in [
+            ("PEAK-Drivers", "5.1.6.1223", Some(Version::new(5, 1, 6))),
+            ("peak-drivers 5.1.6", "5.1.6", Some(Version::new(5, 1, 6))),
+            ("PEAK-Drivers 5.1.6", "", None),
+            ("PEAK-Drivers 5.1.6", "5.1", None),
+            ("PEAK-Drivers 5.1.6", "new", None),
+        ] {
+            assert_eq!(
+                read_traces(&traces(&[(name, version)], true)),
+                (Some(true), expected),
+                "{} {:?}",
+                name,
+                version
+            );
+        }
+    }
+
+    #[test]
+    fn uses_the_newest_of_several_driver_entries() {
+        let apps = [
+            ("PEAK-Drivers 5.0.0", "5.0.0.1027"),
+            ("PEAK-Drivers 5.1.10", "5.1.10.1"),
+            ("PEAK-Drivers 5.1.6", "5.1.6.1223"),
+            ("PEAK-Drivers", ""),
+        ];
+        assert_eq!(
+            read_traces(&traces(&apps, true)),
+            (Some(true), Some(Version::new(5, 1, 10)))
+        );
+    }
+
+    #[test]
+    fn other_peak_software_is_not_the_driver() {
+        let apps = [
+            ("PCAN-Explorer 7", "7.2.0.2311"),
+            ("PEAK-DriversTool", "1.0.0"),
+            ("Tool for PEAK-Drivers", "1.0.0"),
+        ];
+        assert_eq!(read_traces(&traces(&apps, false)), (Some(false), None));
+        assert_eq!(read_traces(&traces(&[], false)), (Some(false), None));
+    }
+
+    /// The service could outlast an uninstalled driver, and another version of
+    /// the driver could have another name. Then the library decides.
+    #[test]
+    fn a_service_without_an_entry_proves_nothing() {
+        assert_eq!(read_traces(&traces(&[], true)), (None, None));
+    }
+
+    #[test]
+    fn recommends_an_update_for_an_old_driver() {
+        let (driver_installed, driver_version) = read_traces(&traces(&PC_WITH_DRIVER, true));
+        let status = evaluate(&Probe {
+            platform: "windows",
+            os_major: Some(10),
+            arch: "x86_64",
+            library: Ok(LibraryInfo {
+                path: PathBuf::from("PCANBasic.dll"),
+                version: Some("5.0.0.1115".to_string()),
+            }),
+            driver_installed,
+            driver_version,
+            usb_adapters: vec![],
+            interfaces: vec![],
+            own_interfaces: vec![],
+            restart_required: false,
+            setup_finished: false,
+        });
+        assert_eq!(status.driver.state, DriverState::UpdateRecommended);
+        assert_eq!(status.driver.version.as_deref(), Some("5.0.0"));
+        assert_eq!(status.install_action, InstallAction::Download);
+    }
+
+    #[tokio::test]
+    async fn updates_an_old_driver() {
+        let new = traces(&[("PEAK-Drivers 5.1.6", "5.1.6.1223")], true);
+        let pc = FakePc::with_old_driver(InstallOutcome::Done, new);
+        let (result, pc, _) = pc.install(&peak_server().await).await;
+        assert_eq!(result.unwrap().result, InstallResult::Installed);
+        assert!(pc.installer_ran());
+    }
+
+    #[tokio::test]
+    async fn a_failed_update_is_not_a_success() {
+        for left in [
+            traces(&PC_WITH_DRIVER, true),
+            // The old driver is gone, but its library is still loaded.
+            traces(&[], true),
+            traces(&[], false),
+        ] {
+            let pc = FakePc::with_old_driver(InstallOutcome::Failed(1603), left.clone());
+            let (result, _, _) = pc.install(&peak_server().await).await;
+            assert_eq!(
+                result.unwrap_err(),
+                "PEAK's installer failed with error 1603.",
+                "{:?}",
+                left
+            );
+        }
+    }
+
+    /// Only checks that Windows allows it: PCs differ in what is installed.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn reads_traces_from_this_pc() {
+        let traces = native::driver_traces().unwrap();
+        assert!(!traces.apps.is_empty());
     }
 
     #[test]

@@ -340,9 +340,12 @@ fn probe(state: &AppState, config_dir: &Path) -> Probe {
 
 /// Whether PEAK's Windows driver is installed, and its version. None means
 /// unknown, and the setup status then depends on the library alone.
-///
-/// Not detected yet: where the driver leaves its traces has to be confirmed
-/// on a real Windows PC first (scripts/windows-driver-facts.ps1).
+#[cfg(target_os = "windows")]
+fn installed_windows_driver() -> (Option<bool>, Option<Version>) {
+    windows::installed_driver()
+}
+
+#[cfg(not(target_os = "windows"))]
 fn installed_windows_driver() -> (Option<bool>, Option<Version>) {
     (None, None)
 }

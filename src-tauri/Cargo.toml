@@ -58,6 +58,8 @@ tar = { version = "0.4", default-features = false }
 [target.'cfg(target_os = "windows")'.dependencies]
 # Uses the certificates and proxy that Windows is set up with
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }
+# Finds an installed driver
+windows-registry = "0.6"
 # Windows version, the PC's own architecture, and checking and starting PEAK's
 # installer
 windows = { version = "0.62", features = [
