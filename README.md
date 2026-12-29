@@ -77,8 +77,10 @@ sudo ip link set up vcan0
 
 ### macOS (PCAN-USB)
 Install the MacCAN PCBUSB library (user-space driver for PCAN-USB interfaces):
-1. Download from https://mac-can.github.io/drivers/libPCBUSB/
-2. Copy `libPCBUSB.dylib` to `/usr/local/lib/` (the app also checks `/opt/homebrew/lib/`)
+1. From https://github.com/mac-can/PCBUSB-Library/releases, download the `.tar.gz` package for your
+   macOS version: 0.13.1 for macOS 15 or later, 0.13 for macOS 12 to 14
+2. Unpack it and copy the library inside (`libPCBUSB.<version>.dylib`) to
+   `/usr/local/lib/libPCBUSB.dylib` (the app also checks `/opt/homebrew/lib/`)
 
 The app loads the library at runtime — it runs fine without it (virtual CAN only) and
 shows attached PCAN-USB devices automatically once the library and device are present.

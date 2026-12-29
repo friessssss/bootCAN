@@ -160,7 +160,7 @@ fn library_candidates() -> Vec<String> {
 
 #[cfg(target_os = "macos")]
 const INSTALL_HINT: &str = "Install the PCBUSB library from \
-     https://mac-can.github.io/drivers/libPCBUSB/ to use PCAN-USB hardware.";
+     https://github.com/mac-can/PCBUSB-Library/releases to use PCAN-USB hardware.";
 #[cfg(target_os = "windows")]
 const INSTALL_HINT: &str = "Install the PEAK-System PCAN device driver (which \
      includes PCANBasic.dll) from https://www.peak-system.com/ to use PCAN-USB hardware.";
