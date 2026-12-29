@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { followInput, spaceAction } from "../keyboard";
+import { followInput, isDialogOpen, spaceAction } from "../keyboard";
 import { useCanStore } from "../stores/canStore";
 import { ReceiveList } from "./ReceiveList";
 import { TraceList } from "./TraceList";
@@ -25,7 +25,7 @@ export function MonitorWindow() {
       const focused = document.activeElement as HTMLElement | null;
       const action = spaceAction(e, focused, input.lastUsed());
       if (action === "none") return;
-      if (document.querySelector('[role="dialog"], .fixed.inset-0')) return;
+      if (isDialogOpen()) return;
       if (selectedTransmitRowId) {
         e.preventDefault();
         if (action === "send") sendTransmitRowOnce(selectedTransmitRowId);

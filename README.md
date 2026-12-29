@@ -84,7 +84,7 @@ bootCAN's own folder, `~/Library/Application Support/com.bootcan.app/drivers/pcb
 
 Once both are ready, choose a bitrate and click **Create your first net**. bootCAN doesn't connect
 until you click **Connect**. You can also continue without an adapter and use the virtual CAN
-interfaces. To see the screen again, click **Check setup** at the right of the toolbar.
+interfaces. To see the screen again, choose **Help → Check Setup…** in the menu.
 
 bootCAN uses its own copy of the driver if one is installed. Otherwise it uses PCBUSB 0.12.2 or
 newer from `/usr/local/lib/` or `/opt/homebrew/lib/`. It never changes the copies there. To install

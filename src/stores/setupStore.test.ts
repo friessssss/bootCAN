@@ -24,7 +24,7 @@ vi.stubGlobal("localStorage", {
 });
 
 import { useCanStore } from "./canStore";
-import { driverWorks, LINKS, setupDetails, setupView, useSetupStore, type InstallState } from "./setupStore";
+import { driverWorks, LINKS, openSetupFromMenu, setupDetails, setupView, useSetupStore, type InstallState } from "./setupStore";
 
 const IDLE: InstallState = { step: "idle" };
 const ended = (outcome: Partial<DriverInstall>): InstallState => ({
@@ -678,6 +678,50 @@ describe("setupStore", () => {
     await store().showMacLicense();
     expect(store().license).toBeNull();
     expect(openUrl.mock.calls).toEqual([[LINKS.macLicense]]);
+  });
+
+  describe("Help > Check Setup in the menu", () => {
+    const blur = vi.fn();
+    let dialog: object | null;
+    const choose = () => listeners.get("open-setup")?.({ payload: null });
+
+    beforeEach(() => {
+      class Element {
+        blur = blur;
+      }
+      blur.mockReset();
+      dialog = null;
+      vi.stubGlobal("HTMLElement", Element);
+      vi.stubGlobal("document", { activeElement: new Element(), querySelector: () => dialog });
+    });
+    afterEach(() => {
+      vi.stubGlobal("document", undefined);
+      vi.stubGlobal("HTMLElement", undefined);
+    });
+
+    test("opens the screen, and keeps what was being typed", async () => {
+      useSetupStore.setState({ screen: "main" });
+      const stop = openSetupFromMenu();
+      choose();
+      expect(store().screen).toBe("setup");
+      expect(blur).toHaveBeenCalledOnce();
+
+      stop();
+      await vi.waitFor(() => expect(listeners.has("open-setup")).toBe(false));
+    });
+
+    test("does nothing behind a dialog, or before the app has started", () => {
+      const stop = openSetupFromMenu();
+      choose();
+      expect(store().screen).toBe("starting");
+
+      useSetupStore.setState({ screen: "main" });
+      dialog = {};
+      choose();
+      expect(store().screen).toBe("main");
+      expect(blur).not.toHaveBeenCalled();
+      stop();
+    });
   });
 
   test("a link that can't be opened is shown", async () => {
