@@ -345,10 +345,9 @@ pub async fn send_once(state: &AppState, frame: FramePayload) -> Result<(), Stri
 
 /// Start sending a frame every `interval_ms` on the connected net it names.
 /// Returns the job id. The job ends with that net's current connection, and
-/// whatever closes the connection reports it, so `_emit` is not needed here.
+/// whatever closes the connection reports it.
 pub async fn start_job(
     state: &AppState,
-    _emit: &EventEmitter,
     frame: FramePayload,
     interval_ms: u64,
 ) -> Result<String, String> {
@@ -720,12 +719,8 @@ mod tests {
             .await
             .unwrap();
         let mut jobs = vec![
-            start_job(&state, &emit, frame(Some("a")), 10)
-                .await
-                .unwrap(),
-            start_job(&state, &emit, frame(Some("b")), 10)
-                .await
-                .unwrap(),
+            start_job(&state, frame(Some("a")), 10).await.unwrap(),
+            start_job(&state, frame(Some("b")), 10).await.unwrap(),
         ];
         wait_until("both jobs send", || {
             tx_count(&state, "a") > 1 && tx_count(&state, "b") > 1
@@ -760,7 +755,7 @@ mod tests {
         let guard = go_offline(&state, &emit).await;
         let connected = connect(&state, emit.clone(), "a", "vcan0", 500_000).await;
         assert_eq!(connected.unwrap_err(), refused);
-        let started = start_job(&state, &emit, frame(Some("a")), 10).await;
+        let started = start_job(&state, frame(Some("a")), 10).await;
         assert_eq!(started.unwrap_err(), refused);
         let sent = send_once(&state, frame(Some("a"))).await;
         assert_eq!(sent.unwrap_err(), refused);
@@ -795,7 +790,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, &emit, frame(Some("a")), 1).await.unwrap();
+        let job = start_job(&state, frame(Some("a")), 1).await.unwrap();
         wait_until("job sends", || tx_count(&state, "a") > 1).await;
 
         let b_guard = net_guard(&state, "b");
@@ -812,8 +807,8 @@ mod tests {
         let a_guard = net_guard(&state, "a");
         let a_guard = a_guard.lock().await;
         let starting = {
-            let (state, emit) = (state.clone(), emit.clone());
-            tokio::spawn(async move { start_job(&state, &emit, frame(Some("a")), 1).await })
+            let state = state.clone();
+            tokio::spawn(async move { start_job(&state, frame(Some("a")), 1).await })
         };
         sleep_ms(50).await;
 
@@ -828,7 +823,7 @@ mod tests {
         drop(a_guard);
         let refused = "bootCAN is going offline";
         assert_eq!(starting.await.unwrap().unwrap_err(), refused);
-        let late = start_job(&state, &emit, frame(Some("a")), 1).await;
+        let late = start_job(&state, frame(Some("a")), 1).await;
         assert_eq!(late.unwrap_err(), refused);
         sleep_ms(50).await;
         assert_eq!(tx_count(&state, "a"), sent);
@@ -848,9 +843,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        start_job(&state, &emit, frame(Some("a")), 10)
-            .await
-            .unwrap();
+        start_job(&state, frame(Some("a")), 10).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -860,7 +853,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, &emit, frame(Some("a")), 1).await.unwrap();
+        let job = start_job(&state, frame(Some("a")), 1).await.unwrap();
 
         let b_guard = net_guard(&state, "b");
         let b_guard = b_guard.lock().await;
@@ -922,9 +915,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, &emit, frame(Some("a")), 2_000)
-            .await
-            .unwrap();
+        let job = start_job(&state, frame(Some("a")), 2_000).await.unwrap();
         wait_until("first send", || tx_count(&state, "a") == 1).await;
 
         disconnect(&state, &emit, "a").await.unwrap();
@@ -972,7 +963,7 @@ mod tests {
                 error,
                 "{net:?}"
             );
-            let started = start_job(&state, &emit, frame(net), 10).await;
+            let started = start_job(&state, frame(net), 10).await;
             assert_eq!(started.unwrap_err(), error, "{net:?}");
         }
         assert!(state.periodic_jobs.read().is_empty());
@@ -994,7 +985,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        assert!(start_job(&state, &emit, frame(Some("a")), 0).await.is_err());
+        assert!(start_job(&state, frame(Some("a")), 0).await.is_err());
         assert!(state.periodic_jobs.read().is_empty());
     }
 
@@ -1005,7 +996,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
+        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
         wait_until("job sends", || tx_count(&state, "a") > 1).await;
 
         stop_job(&state, &job).await;
@@ -1024,7 +1015,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
+        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
         assert!(update_job(&state, &job, frame(None)).is_err());
         assert!(update_job(&state, &job, frame(Some("b"))).is_err());
         update_job(&state, &job, frame(Some("a"))).unwrap();
@@ -1038,9 +1029,7 @@ mod tests {
         connect(&state, emit.clone(), "a", "vcan0", 500_000)
             .await
             .unwrap();
-        start_job(&state, &emit, frame(Some("a")), 20)
-            .await
-            .unwrap();
+        start_job(&state, frame(Some("a")), 20).await.unwrap();
         wait_until("job sends", || tx_count(&state, "a") > 0).await;
         {
             let channel = channel(&state, "a");
@@ -1085,8 +1074,8 @@ mod tests {
         wait_until("jobs taken", || state.periodic_jobs.read().is_empty()).await;
         assert_eq!(channel_state(&state, "a"), ChannelState::Connected);
         let starting = {
-            let (state, emit) = (state.clone(), emit.clone());
-            tokio::spawn(async move { start_job(&state, &emit, frame(Some("a")), 1).await })
+            let state = state.clone();
+            tokio::spawn(async move { start_job(&state, frame(Some("a")), 1).await })
         };
         sleep_ms(50).await;
         finish.send(()).unwrap();
@@ -1138,8 +1127,8 @@ mod tests {
         connect(&state, emit.clone(), "b", "vcan1", 500_000)
             .await
             .unwrap();
-        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
-        let other = start_job(&state, &emit, frame(Some("b")), 5).await.unwrap();
+        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
+        let other = start_job(&state, frame(Some("b")), 5).await.unwrap();
 
         device.unplugged.store(true, Ordering::Relaxed);
         wait_until("clean-up", || task_count(&state, "a") == 0).await;
@@ -1172,7 +1161,7 @@ mod tests {
         for round in 0..120u64 {
             let device = FakeDevice::default();
             connect_fake(&state, &emit, "a", &device).await;
-            jobs.push(start_job(&state, &emit, frame(Some("a")), 1).await.unwrap());
+            jobs.push(start_job(&state, frame(Some("a")), 1).await.unwrap());
 
             device.unplugged.store(true, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_micros(round % 12 * 500)).await;
@@ -1206,7 +1195,7 @@ mod tests {
         let (emit, events) = recording_emitter();
         let device = FakeDevice::default();
         connect_fake(&state, &emit, "a", &device).await;
-        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
+        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
 
         // Queue the reconnect ahead of the lost connection's clean-up.
         let guard = net_guard(&state, "a");
@@ -1280,7 +1269,7 @@ mod tests {
             .dbc_databases
             .write()
             .insert("a".to_string(), DbcDatabase::new());
-        let job = start_job(&state, &emit, frame(Some("a")), 5).await.unwrap();
+        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
         wait_until("job sends", || tx_count(&state, "a") > 1).await;
         let old_channel = channel(&state, "a");
         let mut bus = old_channel.read().subscribe();

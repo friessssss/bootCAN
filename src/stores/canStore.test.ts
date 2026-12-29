@@ -9,14 +9,17 @@ import type {
 } from "../types/can";
 import type { ProjectFile, ProjectNet } from "../types/project";
 
-const { invoke, listeners } = vi.hoisted(() => ({
+const { invoke, listeners, listenGate } = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
+  /** Every `listen` waits for this. */
+  listenGate: { opened: Promise.resolve() as Promise<unknown> },
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
+    await listenGate.opened;
     listeners.set(name, handler);
     return () => listeners.delete(name);
   },
@@ -62,6 +65,9 @@ function row(id: string, overrides: Partial<TransmitRow> = {}): TransmitRow {
 const running = (id: string, jobId: string, overrides: Partial<TransmitRow> = {}) =>
   row(id, { paused: false, backendJobId: jobId, ...overrides });
 
+/** Lets everything that isn't held run as far as it can. */
+const settle = () => new Promise((resolve) => setTimeout(resolve));
+
 /** Makes one command wait until the returned function is called. */
 function hold(command: string) {
   let release!: (value?: unknown) => void;
@@ -73,6 +79,7 @@ function hold(command: string) {
 beforeEach(() => {
   invoke.mockReset();
   invoke.mockResolvedValue(undefined);
+  listenGate.opened = Promise.resolve();
   useCanStore.setState(initialState, true);
 });
 
@@ -104,6 +111,45 @@ test("cleanup releases the listeners and allows a new start", async () => {
   expect(listeners.size).toBe(0);
   await store().initializeBackend();
   expect(listeners.has("periodic-jobs-ended")).toBe(true);
+});
+
+test.each(["get_interfaces", "a listener"])(
+  "cleanup while waiting for %s leaves nothing behind",
+  async (step) => {
+    const timer = vi.spyOn(globalThis, "setInterval");
+    let release: (value?: unknown) => void;
+    if (step === "get_interfaces") {
+      release = hold("get_interfaces");
+    } else {
+      listenGate.opened = new Promise((resolve) => (release = resolve));
+    }
+    const starting = store().initializeBackend();
+    await settle();
+
+    cleanupCanStore();
+    release!([]);
+    await starting;
+    expect(listeners.size).toBe(0);
+    expect(timer).not.toHaveBeenCalled();
+
+    await store().initializeBackend();
+    expect(listeners.size).toBe(6);
+    expect(timer).toHaveBeenCalledTimes(1);
+    timer.mockRestore();
+  }
+);
+
+test("a failed start leaves no listeners behind", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  let calls = 0;
+  listenGate.opened = {
+    then: (resolve: () => void, reject: (error: Error) => void) =>
+      ++calls === 3 ? reject(new Error("no events")) : resolve(),
+  } as unknown as Promise<unknown>;
+  await store().initializeBackend();
+  expect(calls).toBe(3);
+  expect(listeners.size).toBe(0);
+  log.mockRestore();
 });
 
 test.each<ConnectionStatus>(["connecting", "connected", "error"])(
@@ -178,6 +224,48 @@ test("moving a running row to another connected net restarts it there", async ()
   await store().updateTransmitRow("r1", { netId: "b" });
   expect(callsTo("start_periodic_transmit")[0][1]).toMatchObject({ frame: { channel: "b" } });
   expect(rowById("r1")).toMatchObject({ netId: "b", paused: false, backendJobId: "job2" });
+});
+
+test.each<[string, () => unknown]>([
+  ["paused", () => store().toggleTransmitRowPaused("r1")],
+  [
+    "ended",
+    () => listeners.get("periodic-jobs-ended")!({ payload: { jobIds: ["job1"] } }),
+  ],
+  ["moved to no net", () => store().updateTransmitRow("r1", { netId: null })],
+  ["moved to an offline net", () => store().updateTransmitRow("r1", { netId: "off" })],
+  ["left without a net", () => store().removeNet("a")],
+  ["deleted", () => store().removeTransmitRow("r1")],
+  ["replaced by a project", () => useCanStore.setState({ transmitRows: [row("r1")] })],
+])("a row that is %s while an edit stops it does not restart", async (_, change) => {
+  await store().initializeBackend();
+  useCanStore.setState({
+    nets: [net("a"), net("off", "disconnected")],
+    transmitRows: [running("r1", "job1")],
+  });
+  const stopped = hold("stop_periodic_transmit");
+  const editing = store().updateTransmitRow("r1", { cycleMs: 50 });
+  const changing = change();
+  await settle();
+  stopped();
+  await Promise.all([editing, changing]);
+  expect(callsTo("start_periodic_transmit")).toEqual([]);
+  expect(rowById("r1")?.paused ?? true).toBe(true);
+  expect(rowById("r1")?.backendJobId).toBeUndefined();
+});
+
+test("two edits at once restart the row once, with both", async () => {
+  useCanStore.setState({ nets: [net("a"), net("b")], transmitRows: [running("r1", "job1")] });
+  const stopped = hold("stop_periodic_transmit");
+  const edits = [
+    store().updateTransmitRow("r1", { cycleMs: 50 }),
+    store().updateTransmitRow("r1", { netId: "b" }),
+  ];
+  stopped();
+  await Promise.all(edits);
+  expect(callsTo("start_periodic_transmit")).toMatchObject([
+    ["start_periodic_transmit", { frame: { channel: "b" }, intervalMs: 50 }],
+  ]);
 });
 
 test("a job that ends during an edit stays ended", async () => {
@@ -404,8 +492,165 @@ test("a symbol file that can't be attached shows a notice and keeps the net", as
   answer({ load_dbc: new Error("line 3") });
   await store().attachSymbolFile("a", "C:\\cans\\a.sym");
   expect(store().nets).toBe(before);
-  expect(store().notice).toEqual({
+  expect(store().notice).toMatchObject({
     kind: "error",
     text: "Couldn't load symbol file a.sym for a: line 3",
   });
+});
+
+test.each<[string, () => unknown, ConnectionStatus | undefined]>([
+  ["removed", () => useCanStore.setState({ nets: [] }), undefined],
+  ["disconnected", () => store().disconnectNet("a"), "disconnected"],
+  [
+    "replaced by a project",
+    () => useCanStore.setState({ nets: [net("a", "disconnected")] }),
+    "disconnected",
+  ],
+])("a failed connect says nothing if the net was %s", async (_, change, status) => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  useCanStore.setState({ nets: [net("a", "disconnected")] });
+  let fail!: (reason: string) => void;
+  const connected = new Promise((_resolve, reject) => (fail = reject));
+  invoke.mockImplementation(async (name) => (name === "connect_channel" ? connected : undefined));
+  const connecting = store().connectNet("a");
+  await change();
+  fail("no driver");
+  await connecting;
+  expect(store().notice).toBeNull();
+  expect(store().nets[0]?.connectionStatus).toBe(status);
+  log.mockRestore();
+});
+
+test("attaching a symbol file clears only that net's earlier failure", async () => {
+  answer({ load_project: projectFile(), load_dbc: new Error("no such file") });
+  await store().loadProject("/good.bootcan");
+  answer({ get_message_names: {} });
+
+  await store().attachSymbolFile("n1", "/other.sym");
+  expect(store().notice).toMatchObject({
+    kind: "error",
+    text: "Couldn't load symbol file n2.dbc for n2: no such file",
+  });
+  await store().attachSymbolFile("n1", "/other.sym");
+  expect(store().notice?.text).toContain("n2.dbc");
+  await store().attachSymbolFile("n2", "/other.dbc");
+  expect(store().notice).toBeNull();
+
+  const unrelated = { kind: "error" as const, text: "Couldn't save the project: disk full" };
+  store().setNotice(unrelated);
+  await store().attachSymbolFile("n1", "/other.sym");
+  expect(store().notice).toEqual(unrelated);
+});
+
+// --- Overlapping opens ---
+
+/** Records commands and lets a test answer each one when it wants to. */
+function openByHand() {
+  const waiting: { call: string; answer: (reply: unknown) => void }[] = [];
+  invoke.mockImplementation((name, args) => {
+    const file = (args?.filePath as string | undefined) ?? args?.channelId ?? "";
+    return new Promise((resolve, reject) =>
+      waiting.push({
+        call: `${name} ${file}`.trim(),
+        answer: (reply) => (reply instanceof Error ? reject(reply.message) : resolve(reply)),
+      })
+    );
+  });
+  return {
+    waiting: () => waiting.map((w) => w.call),
+    async reply(call: string, value?: unknown) {
+      const index = waiting.findIndex((w) => w.call === call);
+      expect(index, `${call} is waiting`).toBeGreaterThanOrEqual(0);
+      waiting.splice(index, 1)[0].answer(value);
+      await settle();
+    },
+  };
+}
+
+const projectA = projectFile({ nets: [projectNet("n1", "/a1.sym"), projectNet("n2", "/a2.sym")] });
+const projectB = projectFile({ nets: [{ ...projectNet("n1", "/b1.sym"), name: "B" }] });
+
+/** Finishes opening project B and checks that nothing of A is left. */
+async function finishB(backend: ReturnType<typeof openByHand>, opens: Promise<void>[]) {
+  await backend.reply("reset_session");
+  expect(backend.waiting()).toEqual(["load_dbc /b1.sym"]);
+  await backend.reply("load_dbc /b1.sym");
+  await backend.reply("get_message_names n1", { "2": "FromB" });
+  await Promise.all(opens);
+  expect(backend.waiting()).toEqual([]);
+  expect(store().nets).toMatchObject([{ id: "n1", name: "B", symbolFilePath: "/b1.sym" }]);
+  expect(store().messageNames).toEqual(new Map([["n1", new Map([[2, "FromB"]])]]));
+  expect(store().notice).toBeNull();
+}
+
+test.each([
+  ["read", projectA],
+  ["can't be read", new Error("broken")],
+])("an older project that is %s late is not opened", async (_, reply) => {
+  const backend = openByHand();
+  const opens = [store().loadProject("/a"), store().loadProject("/b")];
+  await backend.reply("load_project /b", projectB);
+  await backend.reply("load_project /a", reply);
+  await finishB(backend, opens);
+});
+
+test.each([
+  ["loads", undefined],
+  ["fails", new Error("line 3")],
+])("a newer project waits for the older symbol file that %s, then replaces it", async (_, reply) => {
+  const backend = openByHand();
+  const opens = [store().loadProject("/a")];
+  await backend.reply("load_project /a", projectA);
+  await backend.reply("reset_session");
+  opens.push(store().loadProject("/b"));
+  await backend.reply("load_project /b", projectB);
+
+  // Resetting now would let the backend add A's symbols to B afterwards.
+  expect(backend.waiting()).toEqual(["load_dbc /a1.sym"]);
+  await backend.reply("load_dbc /a1.sym", reply);
+  if (!reply) await backend.reply("get_message_names n1", { "1": "FromA" });
+  await finishB(backend, opens);
+});
+
+test("a newer project waits for the older one to go offline", async () => {
+  const backend = openByHand();
+  const opens = [store().loadProject("/a")];
+  await backend.reply("load_project /a", projectA);
+  opens.push(store().loadProject("/b"));
+  await backend.reply("load_project /b", projectB);
+  expect(backend.waiting()).toEqual(["reset_session"]);
+  await backend.reply("reset_session");
+  await finishB(backend, opens);
+});
+
+test("a newer project that can't be read leaves the open one complete", async () => {
+  const backend = openByHand();
+  const opens = [store().loadProject("/a")];
+  await backend.reply("load_project /a", projectA);
+  opens.push(store().loadProject("/b"));
+  await backend.reply("load_project /b", new Error(TOO_NEW));
+  await backend.reply("reset_session");
+  for (const [file, id] of [["/a1.sym", "n1"], ["/a2.sym", "n2"]]) {
+    await backend.reply(`load_dbc ${file}`);
+    await backend.reply(`get_message_names ${id}`, {});
+  }
+  await Promise.all(opens);
+  expect([...store().messageNames.keys()]).toEqual(["n1", "n2"]);
+  expect(store().notice).toEqual({ kind: "error", text: TOO_NEW });
+});
+
+test("an open that made an older one stop goes on if the next one can't be read", async () => {
+  const backend = openByHand();
+  const opens = [store().loadProject("/a")];
+  await backend.reply("load_project /a", projectA);
+  await backend.reply("reset_session");
+  opens.push(store().loadProject("/b"));
+  await backend.reply("load_project /b", projectB);
+  opens.push(store().loadProject("/c"));
+  await backend.reply("load_dbc /a1.sym");
+  await backend.reply("get_message_names n1", {});
+  await backend.reply("load_project /c", new Error(TOO_NEW));
+  expect(store().notice?.text).toBe(TOO_NEW);
+  store().setNotice(null);
+  await finishB(backend, opens);
 });

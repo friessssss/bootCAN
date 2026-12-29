@@ -61,8 +61,8 @@ A modern, cross-platform CAN/CAN FD network monitoring and analysis tool built w
 ## Prerequisites
 
 ### All Platforms
-- [Node.js](https://nodejs.org/) 18+ and pnpm
-- [Rust](https://rustup.rs/) 1.70+
+- [Node.js](https://nodejs.org/) 22.12+ and pnpm
+- [Rust](https://rustup.rs/) 1.101, installed automatically by rustup
 
 ### Linux (SocketCAN)
 ```bash
