@@ -41,7 +41,8 @@ export interface DriverAction {
 export interface SetupView {
   driver: RowView;
   adapter: RowView;
-  primary: "install" | "website" | "createNet" | "start" | "continue";
+  /** The button to highlight. "restart" is up to the user, so then it is none. */
+  primary: "install" | "website" | "createNet" | "start" | "continue" | "restart";
   notes: string[];
   driverActions: DriverAction[];
   /** Set while the driver is being installed. */
@@ -56,11 +57,23 @@ const PEAK_WEBSITE: DriverAction = { action: "website", label: "Open PEAK's webs
 /** How long a new adapter may take until the driver lists it. */
 const ADAPTER_PATIENCE_MS = 15_000;
 
-/** An adapter is only ready if the app could load a driver, wherever that came from. */
-const worksUnsupported = (
-  driver: SetupStatus["driver"]["state"],
-  adapter: SetupStatus["adapter"]
-) => driver === "unsupported" && adapter.state === "ready";
+/**
+ * Whether the driver works, null if nobody can tell. This is the only place
+ * that decides it. On a PC that bootCAN can't install the driver on, one from
+ * elsewhere can still work, which shows once it lists an adapter.
+ */
+export function driverWorks({ driver, adapter }: SetupStatus): boolean | null {
+  switch (driver.state) {
+    case "ready":
+    case "updateRecommended":
+      return true;
+    case "unsupported":
+      if (adapter.state === "none") return null;
+      return adapter.state === "ready" || adapter.state === "inUse";
+    default:
+      return false;
+  }
+}
 
 /**
  * What the setup screen shows. `adapterSeenForMs` is how long the adapter has
@@ -77,8 +90,7 @@ export function setupView(
   const outcome = install.step === "ended" ? install.outcome : null;
   // The status may not have caught up with the installer yet.
   const state = outcome?.result === "restartRequired" ? "restartRequired" : status.driver.state;
-  const works =
-    state === "ready" || state === "updateRecommended" || worksUnsupported(state, adapter);
+  const works = state !== "restartRequired" && driverWorks(status) === true;
 
   const driverActions: DriverAction[] = [];
   if (!running && state !== "restartRequired") {
@@ -95,7 +107,9 @@ export function setupView(
   }
 
   let primary: SetupView["primary"];
-  if (!works) {
+  if (state === "restartRequired" && !running) {
+    primary = "restart";
+  } else if (!works) {
     primary = running ? "install" : (driverActions[0]?.action ?? "continue");
   } else if (adapter.state !== "ready") {
     primary = "continue";
@@ -121,7 +135,7 @@ export function setupView(
   }
 
   return {
-    driver: driverRow(status, state, install),
+    driver: driverRow(status, state, works, install),
     adapter: adapterRow(status, adapterSeenForMs),
     primary,
     notes,
@@ -137,8 +151,9 @@ function row(tone: RowView["tone"], title: string, lines: string[] = []): RowVie
 }
 
 function driverRow(
-  { platform, driver, adapter, installAction }: SetupStatus,
+  { platform, driver, installAction }: SetupStatus,
   state: SetupStatus["driver"]["state"],
+  works: boolean,
   install: InstallState
 ): RowView {
   if (install.step === "running") {
@@ -193,7 +208,7 @@ function driverRow(
     case "restartRequired":
       return row("attention", "Restart needed", ["Restart the PC to finish installing the driver."]);
     case "unsupported":
-      if (worksUnsupported(state, adapter)) {
+      if (works) {
         return row("ok", `Working${version}, but bootCAN can't update it on this PC`);
       }
       view = row("attention", "bootCAN can't install it on this PC", [
@@ -355,9 +370,6 @@ async function check(): Promise<SetupStatus> {
   return Promise.race([askForStatus(number), timeout]).finally(() => clearTimeout(timer));
 }
 
-const driverWorks = ({ driver }: SetupStatus) =>
-  driver.state === "ready" || driver.state === "updateRecommended";
-
 /**
  * Whether the driver has worked on this computer, so that one that stops
  * working can be told from one that was never wanted.
@@ -431,9 +443,10 @@ export const useSetupStore = create<SetupState>((set, get) => ({
     const { setNotice } = useCanStore.getState();
     try {
       const status = await check();
-      if (driverWorks(status)) {
+      const works = driverWorks(status);
+      if (works) {
         rememberDriver(true);
-      } else if (!status.showOnLaunch && driverWorked()) {
+      } else if (works === false && !status.showOnLaunch && driverWorked()) {
         setNotice({
           kind: "error",
           text: "The driver for your CAN adapter has stopped working.",
@@ -456,11 +469,8 @@ export const useSetupStore = create<SetupState>((set, get) => ({
   openScreen: () => {
     const { notice, setNotice } = useCanStore.getState();
     if (notice?.action === "checkSetup") setNotice(null);
-    set((s) => ({
-      screen: "setup",
-      // How an earlier install ended no longer matters.
-      installState: s.installState.step === "running" ? s.installState : { step: "idle" },
-    }));
+    // Still says how an install ended that was left before its end.
+    set({ screen: "setup" });
   },
 
   watch: () => {
@@ -535,8 +545,13 @@ export const useSetupStore = create<SetupState>((set, get) => ({
   finish: async () => {
     const { status } = get();
     // Whoever leaves with a driver that doesn't work knows about it.
-    if (status) rememberDriver(driverWorks(status));
-    set({ screen: "main" });
+    const works = status && driverWorks(status);
+    if (works !== null) rememberDriver(works);
+    set((s) => ({
+      screen: "main",
+      // How an install ended has been seen now.
+      installState: s.installState.step === "running" ? s.installState : { step: "idle" },
+    }));
     try {
       await invoke("finish_setup");
     } catch (error) {

@@ -24,7 +24,7 @@ vi.stubGlobal("localStorage", {
 });
 
 import { useCanStore } from "./canStore";
-import { LINKS, setupDetails, setupView, useSetupStore, type InstallState } from "./setupStore";
+import { driverWorks, LINKS, setupDetails, setupView, useSetupStore, type InstallState } from "./setupStore";
 
 const IDLE: InstallState = { step: "idle" };
 const ended = (outcome: Partial<DriverInstall>): InstallState => ({
@@ -203,7 +203,7 @@ describe("setupView", () => {
     expect(setupView(works, IDLE, 0, true).primary).toBe("start");
   });
 
-  test("a needed restart leaves only continuing", () => {
+  test("a needed restart highlights no button", () => {
     const fresh = windowsMissing({
       driver: { state: "restartRequired" },
       installAction: "nothing",
@@ -212,7 +212,8 @@ describe("setupView", () => {
     for (const view of [setupView(fresh, IDLE, 0), stale]) {
       expect(view.driver.title).toBe("Restart needed");
       expect(view.driverActions).toEqual([]);
-      expect(view.primary).toBe("continue");
+      expect(view.primary).toBe("restart");
+      expect(view.leaveLabel).toBe("Continue without an adapter");
     }
   });
 
@@ -260,6 +261,29 @@ describe("setupView", () => {
   test("an old problem disappears once the driver works", () => {
     const view = setupView(status(), { step: "failed", error: "No internet." }, 0);
     expect(view.driver.problem).toBeNull();
+  });
+
+  test.each<[string, Overrides, boolean | null]>([
+    ["ready", {}, true],
+    ["ready without an adapter", { adapter: NO_ADAPTER }, true],
+    ["old but usable", { driver: { state: "updateRecommended" } }, true],
+    ["unsupported, listing an adapter", { driver: { state: "unsupported" } }, true],
+    [
+      "unsupported, listing an adapter in use",
+      { driver: { state: "unsupported" }, adapter: { state: "inUse" } },
+      true,
+    ],
+    [
+      "unsupported, not listing the adapter",
+      { driver: { state: "unsupported" }, adapter: { state: "waitingForDriver" } },
+      false,
+    ],
+    ["unsupported, no adapter", { driver: { state: "unsupported" }, adapter: NO_ADAPTER }, null],
+    ["missing", { driver: { state: "missing" } }, false],
+    ["broken", { driver: { state: "broken" } }, false],
+    ["waiting for a restart", { driver: { state: "restartRequired" } }, false],
+  ])("a driver that is %s", (_, facts, works) => {
+    expect(driverWorks(status(facts))).toBe(works);
   });
 
   test("the way out is called by what it does", () => {
@@ -354,6 +378,30 @@ describe("setupStore", () => {
     expect(can().notice).toBeNull();
     await store().finish();
     expect(await relaunch(gone)).toBeNull();
+  });
+
+  test("a working driver on an unsupported PC is only missed when it really fails", async () => {
+    const unsupported = (adapter: Partial<SetupStatus["adapter"]>) =>
+      status({
+        platform: "windows",
+        driver: { state: "unsupported" },
+        adapter,
+        installAction: "website",
+        showOnLaunch: false,
+      });
+    const relaunch = async (next: SetupStatus) => {
+      useSetupStore.setState(initial, true);
+      can().setNotice(null);
+      answers.get_setup_status = next;
+      await store().checkOnLaunch();
+      return can().notice;
+    };
+    expect(await relaunch(unsupported({}))).toBeNull();
+    // Without an adapter nobody can tell, and leaving setup forgets nothing.
+    expect(await relaunch(unsupported(NO_ADAPTER))).toBeNull();
+    await store().finish();
+    const failed = await relaunch(unsupported({ state: "waitingForDriver" }));
+    expect(failed).toMatchObject({ action: "checkSetup" });
   });
 
   test("checks every 2 seconds only while the screen is open", async () => {
@@ -487,6 +535,27 @@ describe("setupStore", () => {
     await installing;
     expect(can().notice).toMatchObject({ kind: "error", action: "checkSetup" });
     expect(can().notice!.text).toContain("No internet.");
+  });
+
+  test("Check setup in the notice shows what went wrong, once", async () => {
+    answers.get_setup_status = windowsMissing();
+    let end!: (value: DriverInstall) => void;
+    answers.install_driver = new Promise((resolve) => (end = resolve));
+    store().openScreen();
+    const installing = store().install();
+    await store().finish();
+    end({ result: "notTrusted", action: "website", message: "Not PEAK's." });
+    await installing;
+    expect(can().notice).toMatchObject({ action: "checkSetup" });
+
+    store().openScreen();
+    const view = setupView(store().status!, store().installState, 0);
+    expect(view.driver.problem).toBe("Not PEAK's.");
+    expect(view.primary).toBe("website");
+
+    await store().finish();
+    store().openScreen();
+    expect(store().installState).toEqual(IDLE);
   });
 
   describe("the notice after leaving during an install", () => {
