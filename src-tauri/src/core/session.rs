@@ -402,10 +402,23 @@ pub async fn start_job(
 }
 
 /// Stop one job and wait for it. Unknown ids are fine: the job already ended.
+///
+/// On a bus that can't take frames, for example because the other device is
+/// off, the driver still holds some of the job's frames. They are dropped, or
+/// they would all be sent when that device comes back.
 pub async fn stop_job(state: &AppState, job_id: &str) {
+    let channel_id = state
+        .periodic_jobs
+        .read()
+        .get(job_id)
+        .map(|job| job.channel_id.clone());
     for (id, task) in take_jobs(state, |id, _| id == job_id) {
         let _ = task.await;
         log::info!("Periodic transmit job {} stopped", id);
+    }
+    let channel = channel_id.and_then(|id| state.channel_manager.read().get_channel(&id));
+    if let Some(channel) = channel {
+        channel.write().discard_unsent();
     }
 }
 
@@ -456,6 +469,8 @@ async fn cyclic_loop(
     batcher: FrameBatcher,
 ) {
     let mut interval = tokio::time::interval(period);
+    // After a delay, never catch up with a burst.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             // Check for cancellation first, so a due tick can't win over it.
@@ -684,6 +699,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeDevice {
         unplugged: Arc<AtomicBool>,
+        /// Frames that wait for the bus
+        unsent: Arc<AtomicUsize>,
     }
 
     impl CanInterface for FakeDevice {
@@ -700,6 +717,11 @@ mod tests {
             true
         }
         fn send(&mut self, _frame: &CanFrame) -> Result<(), String> {
+            self.unsent.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn discard_unsent(&mut self) -> Result<(), String> {
+            self.unsent.store(0, Ordering::Relaxed);
             Ok(())
         }
         fn receive_batch(&mut self, _max: usize) -> Result<Vec<CanFrame>, String> {
@@ -838,6 +860,44 @@ mod tests {
 
         drop(connecting);
         going_offline.await.unwrap();
+        assert_eq!(channel_state(&state, "a"), ChannelState::Disconnected);
+        assert!(state.channel_tasks.lock().is_empty());
+    }
+
+    /// The gate stays held for as long as the driver takes to open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_holds_the_gate_until_the_driver_has_opened() {
+        let state = AppState::default();
+        let (emit, events) = recording_emitter();
+        let opening = Arc::new(AtomicBool::new(false));
+        let (open, wait_for_open) = std::sync::mpsc::channel::<()>();
+        let channel = state.channel_manager.write().get_or_create_channel("a");
+        channel.write().before_open = Some(Box::new({
+            let (opening, wait_for_open) = (opening.clone(), Mutex::new(wait_for_open));
+            move || {
+                opening.store(true, Ordering::SeqCst);
+                let _ = wait_for_open.lock().recv();
+            }
+        }));
+        let connecting = {
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { connect(&state, emit, "a", "vcan0", 500_000).await })
+        };
+        wait_until("driver opening", || opening.load(Ordering::SeqCst)).await;
+        assert!(state.gate.try_write().is_err());
+
+        let going_offline = {
+            let (state, emit) = (state.clone(), emit.clone());
+            tokio::spawn(async move { drop(go_offline(&state, &emit).await) })
+        };
+        sleep_ms(50).await;
+        assert!(!going_offline.is_finished());
+        assert!(events.lock().is_empty());
+
+        open.send(()).unwrap();
+        connecting.await.unwrap().unwrap();
+        going_offline.await.unwrap();
+        assert_eq!(channel.read().last_connection(), 1);
         assert_eq!(channel_state(&state, "a"), ChannelState::Disconnected);
         assert!(state.channel_tasks.lock().is_empty());
     }
@@ -1118,6 +1178,51 @@ mod tests {
 
         disconnect(&state, &emit, "a").await.unwrap();
         assert!(ended_jobs(&events).is_empty());
+    }
+
+    /// The other device is off: nothing leaves the driver's queue.
+    #[tokio::test]
+    async fn stopping_a_job_drops_its_unsent_frames() {
+        let state = AppState::default();
+        let (emit, _) = recording_emitter();
+        let device = FakeDevice::default();
+        connect_fake(&state, &emit, "a", &device).await;
+        let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
+        let unsent = || device.unsent.load(Ordering::Relaxed);
+        wait_until("frames queue up", || unsent() > 2).await;
+
+        stop_job(&state, &job).await;
+        assert_eq!(unsent(), 0);
+        sleep_ms(50).await;
+        assert_eq!(unsent(), 0);
+
+        // A job that has already ended leaves other frames alone.
+        send_once(&state, frame(Some("a"))).await.unwrap();
+        stop_job(&state, &job).await;
+        assert_eq!(unsent(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delayed_job_does_not_catch_up_with_a_burst() {
+        let state = AppState::default();
+        let (emit, _) = recording_emitter();
+        connect(&state, emit.clone(), "a", "vcan0", 500_000)
+            .await
+            .unwrap();
+        start_job(&state, frame(Some("a")), 100).await.unwrap();
+        wait_until("job sends", || tx_count(&state, "a") > 0).await;
+
+        let channel = channel(&state, "a");
+        let mut held = channel.write();
+        std::thread::sleep(Duration::from_secs(1));
+        held.stats.tx_count = 0;
+        let released = Instant::now();
+        drop(held);
+        sleep_ms(50).await;
+        let sent = tx_count(&state, "a");
+        // The waiting frame, the tick that came due, and those due since
+        let due = released.elapsed().as_millis() as u64 / 100;
+        assert!(sent <= 3 + due, "{sent} sent after {due} periods");
     }
 
     #[tokio::test]

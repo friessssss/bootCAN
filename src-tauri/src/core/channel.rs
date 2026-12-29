@@ -50,6 +50,9 @@ pub struct Channel {
     recorder: Option<TraceRecorder>,
     /// Number of the latest successful connection; see `connection`.
     last_connection: u64,
+    /// Called when the driver is about to open, to stand in for a slow one.
+    #[cfg(test)]
+    pub before_open: Option<Box<dyn FnMut() + Send + Sync>>,
 }
 
 impl Channel {
@@ -65,6 +68,8 @@ impl Channel {
             filter: FilterSet::default(),
             recorder: None,
             last_connection: 0,
+            #[cfg(test)]
+            before_open: None,
         }
     }
 
@@ -132,6 +137,11 @@ impl Channel {
             return Err(format!("Unknown interface type: {}", config.interface_id));
         };
 
+        #[cfg(test)]
+        if let Some(before_open) = &mut self.before_open {
+            before_open();
+        }
+
         // Store the interface and connect
         self.interface = Some(interface);
 
@@ -189,6 +199,16 @@ impl Channel {
             Ok(())
         } else {
             Err("No interface connected".to_string())
+        }
+    }
+
+    /// Drop frames that the driver could not send yet; see
+    /// [`CanInterface::discard_unsent`].
+    pub fn discard_unsent(&mut self) {
+        if let Some(iface) = &mut self.interface {
+            if let Err(e) = iface.discard_unsent() {
+                log::warn!("Channel {} kept unsent frames: {}", self.id, e);
+            }
         }
     }
 
