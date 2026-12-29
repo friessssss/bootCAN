@@ -5,9 +5,14 @@
 //! the rules can be tested without a driver or an adapter. Nothing here opens
 //! a CAN channel.
 
+// Windows only, but tested on every system
+#[cfg(any(target_os = "windows", test))]
+pub mod download;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod usb;
+#[cfg(any(target_os = "windows", test))]
+pub mod windows;
 
 use crate::core::settings;
 use crate::hal::library_search::{LibraryInfo, LoadFailure, Rejection};
@@ -100,6 +105,31 @@ pub struct SetupStatus {
     pub adapter: AdapterStatus,
     pub install_action: InstallAction,
     pub show_on_launch: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+// Only Windows uses all of them.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub enum InstallResult {
+    /// On Windows, a fresh check has confirmed that the driver works.
+    Installed,
+    RestartRequired,
+    /// By the user, in bootCAN or in Windows.
+    Cancelled,
+    /// The downloaded installer is not certain to be PEAK's, so it was not run.
+    NotTrusted,
+}
+
+/// How an install ended. Anything else that goes wrong is an error, after
+/// which trying again makes sense.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverInstall {
+    pub result: InstallResult,
+    /// What the user can do next.
+    pub action: InstallAction,
+    pub message: Option<String>,
 }
 
 /// Everything [`evaluate`] needs to know about this computer.
@@ -360,8 +390,8 @@ fn os_major() -> Option<u32> {
 /// The real version, whichever versions the app's manifest lists.
 #[cfg(target_os = "windows")]
 fn os_major() -> Option<u32> {
-    use windows::Wdk::System::SystemServices::RtlGetVersion;
-    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    use ::windows::Wdk::System::SystemServices::RtlGetVersion;
+    use ::windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 
     let mut info = OSVERSIONINFOW {
         dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
@@ -383,13 +413,13 @@ fn os_major() -> Option<u32> {
 /// start a program that is linked to a missing function.
 #[cfg(target_os = "windows")]
 fn native_arch() -> &'static str {
-    use windows::core::{s, w, BOOL};
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows::Win32::System::SystemInformation::{
+    use ::windows::core::{s, w, BOOL};
+    use ::windows::Win32::Foundation::HANDLE;
+    use ::windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use ::windows::Win32::System::SystemInformation::{
         IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
     };
-    use windows::Win32::System::Threading::GetCurrentProcess;
+    use ::windows::Win32::System::Threading::GetCurrentProcess;
 
     type IsWow64Process2 =
         unsafe extern "system" fn(HANDLE, *mut IMAGE_FILE_MACHINE, *mut IMAGE_FILE_MACHINE) -> BOOL;
@@ -454,12 +484,36 @@ pub async fn finish_setup(app: AppHandle) -> Result<(), String> {
     })
 }
 
-/// Install the driver. Whether it works afterwards is for `get_setup_status`
-/// to say.
+/// Install the driver. On a Mac, whether it works afterwards is for
+/// `get_setup_status` to say.
+///
+/// On Windows this takes minutes and reports `driver-install-progress`.
 #[tauri::command]
-pub async fn install_driver(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+pub async fn install_driver(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<DriverInstall, String> {
     let _installing = begin_install(&state)?;
-    install_for_this_system(app).await
+    install_for_this_system(&state, app).await
+}
+
+/// Cancel the running driver install. Returns false if there is none, or if
+/// PEAK's installer has already been started: only its own window can stop it
+/// then.
+#[tauri::command]
+pub fn cancel_driver_install(state: State<'_, AppState>) -> bool {
+    cancel_install(&state)
+}
+
+fn cancel_install(state: &AppState) -> bool {
+    match &*state.driver_install_cancel.lock() {
+        // Unlike `send`, this also works while nothing is waiting for it.
+        Some(cancel) => {
+            cancel.send_replace(true);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Only one install at a time: the lock must be held until it is over.
@@ -471,15 +525,34 @@ fn begin_install(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, ()>, St
 }
 
 #[cfg(target_os = "macos")]
-async fn install_for_this_system(app: AppHandle) -> Result<(), String> {
+async fn install_for_this_system(
+    _state: &AppState,
+    app: AppHandle,
+) -> Result<DriverInstall, String> {
     tokio::task::spawn_blocking(move || macos::install_bundled(&app))
         .await
-        .map_err(|e| format!("Could not install the driver: {}", e))?
+        .map_err(|e| format!("Could not install the driver: {}", e))??;
+    Ok(DriverInstall {
+        result: InstallResult::Installed,
+        action: InstallAction::Nothing,
+        message: None,
+    })
 }
 
-#[cfg(not(target_os = "macos"))]
-async fn install_for_this_system(_app: AppHandle) -> Result<(), String> {
-    Err("bootCAN can't install the driver on this system yet.".to_string())
+#[cfg(target_os = "windows")]
+async fn install_for_this_system(
+    state: &AppState,
+    app: AppHandle,
+) -> Result<DriverInstall, String> {
+    windows::install_from_peak(state, app).await
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+async fn install_for_this_system(
+    _state: &AppState,
+    _app: AppHandle,
+) -> Result<DriverInstall, String> {
+    Err("bootCAN can't install the driver on this system.".to_string())
 }
 
 #[cfg(test)]
@@ -926,6 +999,22 @@ mod tests {
         assert_eq!(
             json!([Action::Bundled, Action::Download, Action::Website]),
             json!(["bundled", "download", "website"])
+        );
+        assert_eq!(
+            json!(DriverInstall {
+                result: InstallResult::NotTrusted,
+                action: Action::Website,
+                message: Some("why".to_string()),
+            }),
+            json!({ "result": "notTrusted", "action": "website", "message": "why" })
+        );
+        assert_eq!(
+            json!([
+                InstallResult::Installed,
+                InstallResult::RestartRequired,
+                InstallResult::Cancelled
+            ]),
+            json!(["installed", "restartRequired", "cancelled"])
         );
     }
 

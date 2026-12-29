@@ -12,7 +12,7 @@ use core::trace_buffer::TraceRecorder;
 use core::trace_logger::TraceLogger;
 use core::trace_player::TracePlayer;
 use parking_lot::{Mutex, RwLock};
-use setup::{finish_setup, get_setup_status, install_driver};
+use setup::{cancel_driver_install, finish_setup, get_setup_status, install_driver};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::Arc;
@@ -62,6 +62,9 @@ pub struct AppState {
     pub driver_restart_required: Arc<AtomicBool>,
     /// Held while a driver is being installed
     pub driver_install: Arc<TokioMutex<()>>,
+    /// Cancels the running driver install. None when there is none, or when it
+    /// is too late to cancel it.
+    pub driver_install_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
 }
 
 impl Default for AppState {
@@ -81,6 +84,7 @@ impl Default for AppState {
             playback_task: Arc::new(Mutex::new(None)),
             driver_restart_required: Arc::new(AtomicBool::new(false)),
             driver_install: Arc::new(TokioMutex::new(())),
+            driver_install_cancel: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -213,6 +217,7 @@ pub fn run() {
             get_setup_status,
             finish_setup,
             install_driver,
+            cancel_driver_install,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
