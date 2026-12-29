@@ -201,7 +201,7 @@ bootCAN/
 
 1. Click **New Message** in the transmit list below the receive list
 2. Choose the net, then set the ID, DLC, data or signal values, and the cycle time. Use 0 to send only by hand
-3. Send the message once with its send button, or select it and press the spacebar. Start a cyclic message with its play button
+3. Send the message once with its send button, or click its row and press the spacebar. Start a cyclic message with its play button
 4. Sent messages appear in the trace with the direction "TX"
 
 ### Signal Plotting
