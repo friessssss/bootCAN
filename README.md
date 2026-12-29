@@ -154,7 +154,6 @@ bootCAN/
 │   │   │   │   ├── parser.rs    # DBC file parser
 │   │   │   │   ├── sym_parser.rs # SYM file parser
 │   │   │   │   └── models.rs    # Data models
-│   │   │   ├── trace_logger.rs   # Trace file logging
 │   │   │   ├── trace_player.rs  # Trace file playback (with parallel parsing)
 │   │   │   ├── bus_stats.rs     # Bus statistics
 │   │   │   └── message.rs       # CAN message models

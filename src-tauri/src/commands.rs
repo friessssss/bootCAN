@@ -11,7 +11,6 @@ use crate::core::project::{
 use crate::core::session::{self, EventEmitter};
 use crate::core::trace_buffer::{TraceStatus, TraceWindow, TRACE_UI_WINDOW};
 use crate::core::trace_export::{self, ExportFormat, TraceBus};
-use crate::core::trace_logger::{TraceFormat, TraceLogger, TraceLoggerConfig};
 use crate::core::trace_player::PlaybackState;
 use crate::hal::traits::{enumerate_interfaces, InterfaceInfo};
 use crate::AppState;
@@ -292,79 +291,6 @@ pub async fn export_trace(
     })
     .await
     .map_err(|e| format!("Export task failed: {e}"))?
-}
-
-/// Start trace logging
-#[tauri::command]
-pub async fn start_logging(
-    state: State<'_, AppState>,
-    file_path: String,
-    format: String,
-) -> Result<(), String> {
-    let format = match format.to_lowercase().as_str() {
-        "csv" => TraceFormat::Csv,
-        "trc" => TraceFormat::Trc,
-        _ => return Err("Invalid format. Use 'csv' or 'trc'".to_string()),
-    };
-
-    let config = TraceLoggerConfig {
-        format,
-        file_path: PathBuf::from(file_path),
-        auto_split: false,
-        max_file_size_mb: None,
-        max_file_duration_sec: None,
-    };
-
-    let mut logger = TraceLogger::new(config);
-    logger.start().await?;
-
-    // Get sender and hook it up to message events
-    if let Some(sender) = logger.get_sender() {
-        // Subscribe to channel messages and forward to logger
-        let channel = {
-            let manager = state.channel_manager.read();
-            manager.get_active_channel()
-        };
-
-        if let Some(channel) = channel {
-            let mut rx = channel.read().subscribe();
-            let sender_clone = sender.clone();
-
-            // Forward frames to the logger only; the receive pump already
-            // delivers them to the frontend via the frame batcher.
-            tokio::spawn(async move {
-                loop {
-                    match rx.recv().await {
-                        Ok(frame) => {
-                            if sender_clone.send(frame).is_err() {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            log::warn!("Trace logger lagged, {} frames skipped", n);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
-        }
-    }
-
-    *state.trace_logger.write() = Some(logger);
-    Ok(())
-}
-
-/// Stop trace logging
-#[tauri::command]
-pub async fn stop_logging(state: State<'_, AppState>) -> Result<(), String> {
-    let logger_opt = {
-        let mut guard = state.trace_logger.write();
-        guard.take()
-    };
-    if let Some(mut logger) = logger_opt {
-        logger.stop().await?;
-    }
-    Ok(())
 }
 
 /// Load trace file for playback

@@ -8,7 +8,6 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::broadcast;
 
 /// Connection state for a CAN channel
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +44,6 @@ pub struct Channel {
     pub stats: BusStats,
     interface: Option<Box<dyn CanInterface>>,
     start_time: Option<Instant>,
-    message_tx: broadcast::Sender<CanFrame>,
     filter: FilterSet,
     /// Background trace. Recording is gated inside the recorder, so this can
     /// stay attached across start/stop.
@@ -57,8 +55,6 @@ pub struct Channel {
 impl Channel {
     /// Create a new channel
     pub fn new(id: String) -> Self {
-        // Large capacity so the trace-logger subscriber can't lag under flood
-        let (message_tx, _) = broadcast::channel(65_536);
         Self {
             id,
             config: ChannelConfig::default(),
@@ -66,7 +62,6 @@ impl Channel {
             stats: BusStats::new(),
             interface: None,
             start_time: None,
-            message_tx,
             filter: FilterSet::default(),
             recorder: None,
             last_connection: 0,
@@ -76,11 +71,6 @@ impl Channel {
     /// Attach the app-wide trace recorder. Frames are stored only while it is running.
     pub fn attach_recorder(&mut self, recorder: TraceRecorder) {
         self.recorder = Some(recorder);
-    }
-
-    /// Get a receiver for incoming messages
-    pub fn subscribe(&self) -> broadcast::Receiver<CanFrame> {
-        self.message_tx.subscribe()
     }
 
     /// Number of the current connection, or None when not connected. Every
@@ -186,17 +176,15 @@ impl Channel {
             iface.send(&frame)?;
             self.stats.record_tx(frame.dlc);
 
-            // Broadcast the sent frame
-            let mut sent_frame = frame;
-            sent_frame.direction = "tx".to_string();
-            sent_frame.channel = self.id.clone();
-            if let Some(start) = self.start_time {
-                sent_frame.timestamp = start.elapsed().as_secs_f64();
-            }
             if let Some(recorder) = &self.recorder {
+                let mut sent_frame = frame;
+                sent_frame.direction = "tx".to_string();
+                sent_frame.channel = self.id.clone();
+                if let Some(start) = self.start_time {
+                    sent_frame.timestamp = start.elapsed().as_secs_f64();
+                }
                 recorder.record(&sent_frame);
             }
-            let _ = self.message_tx.send(sent_frame);
 
             Ok(())
         } else {
@@ -206,8 +194,7 @@ impl Channel {
 
     /// Drain up to `max` received frames (non-blocking).
     ///
-    /// Stamps channel/direction, applies the software filter, records stats,
-    /// and broadcasts each passing frame to subscribers (trace logger).
+    /// Stamps channel/direction, records stats and applies the software filter.
     /// Driver-provided (hardware) timestamps are preserved; frames without one
     /// (timestamp == 0.0) are stamped with time-since-connect.
     ///
@@ -245,7 +232,6 @@ impl Channel {
                 recorder.record(&frame);
             }
             if self.filter.matches(&frame) {
-                let _ = self.message_tx.send(frame.clone());
                 out.push(frame);
             }
         }

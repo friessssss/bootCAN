@@ -516,12 +516,12 @@ fn cancel_install(state: &AppState) -> bool {
     }
 }
 
-/// Only one install at a time: the lock must be held until it is over.
-fn begin_install(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
-    state
-        .driver_install
-        .try_lock()
-        .map_err(|_| "The driver is already being installed.".to_string())
+/// Only one install at a time: the lock must be held until it is over. An
+/// update of bootCAN holds it too.
+pub(crate) fn begin_install(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+    state.driver_install.try_lock().map_err(|_| {
+        "The driver is already being installed, or bootCAN is being updated.".to_string()
+    })
 }
 
 #[cfg(target_os = "macos")]

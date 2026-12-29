@@ -1384,7 +1384,6 @@ mod tests {
         let job = start_job(&state, frame(Some("a")), 5).await.unwrap();
         wait_until("job sends", || tx_count(&state, "a") > 1).await;
         let old_channel = channel(&state, "a");
-        let mut bus = old_channel.read().subscribe();
 
         reset(&state, &emit).await;
 
@@ -1395,12 +1394,14 @@ mod tests {
         assert!(state.channel_manager.read().channels().is_empty());
 
         // Neither frames still queued for the lists nor new ones on the bus.
-        while bus.try_recv().is_ok() {}
-        let sent = old_channel.read().stats.tx_count;
+        let counts = || {
+            let channel = old_channel.read();
+            (channel.stats.tx_count, channel.stats.rx_count)
+        };
+        let before = counts();
         sleep_ms(100).await;
         assert!(state.frame_batcher.drain().is_empty());
-        assert!(bus.try_recv().is_err());
-        assert_eq!(old_channel.read().stats.tx_count, sent);
+        assert_eq!(counts(), before);
 
         // The next project can use the same net.
         connect(&state, emit.clone(), "a", "vcan0", 500_000)

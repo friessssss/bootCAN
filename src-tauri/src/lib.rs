@@ -10,7 +10,6 @@ use core::channel::ChannelManager;
 use core::dbc::DbcDatabase;
 use core::message::CanFrame;
 use core::trace_buffer::TraceRecorder;
-use core::trace_logger::TraceLogger;
 use core::trace_player::TracePlayer;
 use parking_lot::{Mutex, RwLock};
 use setup::{cancel_driver_install, finish_setup, get_setup_status, install_driver};
@@ -43,8 +42,6 @@ pub struct AppState {
     pub channel_manager: Arc<RwLock<ChannelManager>>,
     /// Active periodic transmit jobs by job id
     pub periodic_jobs: Arc<RwLock<HashMap<String, PeriodicJob>>>,
-    /// Trace logger for recording CAN messages
-    pub trace_logger: Arc<RwLock<Option<TraceLogger>>>,
     /// Background trace retained independently of the on-screen window
     pub trace_recorder: TraceRecorder,
     /// Trace player for replaying log files (using tokio::RwLock for async compatibility)
@@ -65,7 +62,7 @@ pub struct AppState {
     pub playback_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// The driver installer asked for a restart of the computer
     pub driver_restart_required: Arc<AtomicBool>,
-    /// Held while a driver is being installed
+    /// Held while a driver or an update of bootCAN is being installed
     pub driver_install: Arc<TokioMutex<()>>,
     /// Cancels the running driver install. None when there is none, or when it
     /// is too late to cancel it.
@@ -77,7 +74,6 @@ impl Default for AppState {
         Self {
             channel_manager: Arc::new(RwLock::new(ChannelManager::new())),
             periodic_jobs: Arc::new(RwLock::new(HashMap::new())),
-            trace_logger: Arc::new(RwLock::new(None)),
             trace_recorder: TraceRecorder::new(),
             trace_player: Arc::new(TokioRwLock::new(TracePlayer::new())),
             dbc_databases: Arc::new(RwLock::new(HashMap::new())),
@@ -199,8 +195,6 @@ pub fn run() {
             get_trace_status,
             get_trace_window,
             export_trace,
-            start_logging,
-            stop_logging,
             load_trace,
             get_trace_frames,
             start_playback,

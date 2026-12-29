@@ -21,10 +21,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Runtime, State};
 use tauri_plugin_updater::{Error, Update, Updater, UpdaterExt};
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard};
 
 const NOT_SET_UP: &str = "Updates aren't set up in this build.";
 const MOVE_FIRST: &str = "Move bootCAN to your Applications folder first.";
+const NOT_A_BUNDLE: &str =
+    "bootCAN is not running as an installed app, so it can't be updated from here.";
+const DRIVER_INSTALLING: &str =
+    "The driver is being installed. Wait until that is finished before updating.";
 
 /// For the whole check, which only fetches a small file
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -113,6 +117,21 @@ fn needs_move(path: &Path) -> bool {
             .any(|part| part.as_os_str() == "AppTranslocation")
 }
 
+/// On a Mac the plugin replaces the bundle. Without one it would replace the
+/// folder that the program is in, whatever else is there.
+fn is_in_app_bundle(program: &Path) -> bool {
+    let Some(bundle) = program
+        .parent()
+        .filter(|folder| folder.ends_with("Contents/MacOS"))
+        .and_then(|folder| folder.ancestors().nth(2))
+    else {
+        return false;
+    };
+    bundle
+        .extension()
+        .is_some_and(|extension| extension == "app")
+}
+
 fn pending_notice(running: &str, pending: Option<&str>) -> Option<String> {
     let pending = Version::parse(pending?).ok()?;
     let running = Version::parse(running).ok()?;
@@ -128,9 +147,11 @@ fn take_notice(config_dir: &Path, running: &str) -> Option<String> {
     pending_notice(running, Some(&pending))
 }
 
-/// While this exists nothing connects, sends or records.
+/// While this exists nothing connects, sends or records, and no driver is
+/// installed.
 #[must_use = "dropping this allows connecting and recording again"]
 struct Installed {
+    _driver: OwnedMutexGuard<()>,
     _recording: Option<RecordingHold>,
     _offline: OfflineGuard,
 }
@@ -147,13 +168,22 @@ async fn install_with(
     version: &str,
     install: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<Installed, String> {
-    // Checks and holds in one step, so nothing can start recording from here on.
+    // Checks and holds in one step, and so does the recording below: neither can
+    // start from here on.
+    let driver = state
+        .driver_install
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| DRIVER_INSTALLING.to_string())?;
     let recording = state.trace_recorder.hold_off();
     if let Some(blocker) = install_blocker(recording.is_none()) {
         return Err(blocker.to_string());
     }
     if needs_move(app_path) {
         return Err(MOVE_FIRST.to_string());
+    }
+    if cfg!(target_os = "macos") && !is_in_app_bundle(app_path) {
+        return Err(NOT_A_BUNDLE.to_string());
     }
     settings::update(config_dir, |settings| {
         settings.pending_update = Some(version.to_string());
@@ -170,6 +200,7 @@ async fn install_with(
         return Err(message);
     }
     Ok(Installed {
+        _driver: driver,
         _recording: recording,
         _offline: offline,
     })
@@ -215,6 +246,7 @@ fn download_failed(error: &Error) -> String {
         Error::Minisign(_)
         | Error::Base64(_)
         | Error::SignatureUtf8(_)
+        | Error::MissingSignedVersion
         | Error::SignedVersionMismatch { .. } => {
             "The downloaded update could not be verified, so it was discarded."
         }
@@ -384,6 +416,7 @@ mod tests {
     use super::*;
     use crate::core::channel::ChannelState;
     use crate::core::settings::Settings;
+    use crate::setup::begin_install;
     use serde_json::json;
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -546,6 +579,67 @@ mod tests {
         fixture.state.trace_recorder.start(HashMap::new()).unwrap();
     }
 
+    #[test]
+    fn a_mac_app_is_inside_its_bundle() {
+        for path in [
+            APP,
+            "/Users/me/My Apps/bootCAN 2.app/Contents/MacOS/bootcan",
+        ] {
+            assert!(is_in_app_bundle(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/Users/me/bootCAN/src-tauri/target/debug/bootcan",
+            "/Users/me/bootCAN.app/bootcan",
+            "/Users/me/Contents/MacOS/bootcan",
+            "/Users/me/bootCAN.app/Contents/MacOS/deps/bootcan",
+            "bootcan",
+        ] {
+            assert!(!is_in_app_bundle(Path::new(path)), "{path}");
+        }
+    }
+
+    /// The plugin would replace the whole folder the program is in.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn install_is_refused_outside_an_app_bundle() {
+        let fixture = Fixture::new().await;
+        let error = fixture
+            .refused("/Users/me/bootCAN/src-tauri/target/debug/bootcan")
+            .await;
+        assert!(error.contains("not running as an installed app"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn install_is_refused_while_a_driver_is_being_installed() {
+        let fixture = Fixture::new().await;
+        let driver = begin_install(&fixture.state).unwrap();
+        let error = fixture.refused(APP).await;
+        assert!(error.contains("driver"), "{error}");
+        drop(driver);
+        drop(fixture.install(APP, || Ok(())).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn no_driver_install_starts_during_an_update() {
+        let fixture = Fixture::new().await;
+        let state = fixture.state.clone();
+        let installed = fixture
+            .install(APP, move || {
+                assert!(begin_install(&state).is_err());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // Until the restart
+        let error = begin_install(&fixture.state).err().unwrap();
+        assert!(error.contains("bootCAN is being updated"), "{error}");
+        drop(installed);
+
+        let failed = fixture.install(APP, || Err("no space".to_string())).await;
+        assert!(failed.is_err());
+        assert!(begin_install(&fixture.state).is_ok());
+    }
+
     /// On Windows the process ends inside the install step, so what is true
     /// there is all that counts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -679,6 +773,7 @@ mod tests {
             config.endpoints[0].as_str(),
             "https://github.com/friessssss/bootCAN/releases/latest/download/latest.json"
         );
+        assert!(config.require_signed_version);
         assert_eq!(config.windows.unwrap().install_mode.to_string(), "passive");
     }
 
@@ -751,6 +846,7 @@ mod tests {
                         "pubkey": public_key.unwrap_or(&own_key),
                         "endpoints": [format!("{url}/latest.json")],
                         "dangerousInsecureTransportProtocol": true,
+                        "requireSignedVersion": true,
                     }),
                 );
                 let app = mock_builder()
@@ -781,9 +877,16 @@ mod tests {
 
         /// As `tauri build` does
         fn sign(keys: &KeyPair, version: &str, bytes: &[u8]) -> String {
-            let comment = format!("timestamp:1\tfile:package\tversion:{version}");
+            sign_with_comment(
+                keys,
+                &format!("timestamp:1\tfile:package\tversion:{version}"),
+                bytes,
+            )
+        }
+
+        fn sign_with_comment(keys: &KeyPair, comment: &str, bytes: &[u8]) -> String {
             let signature =
-                minisign::sign(Some(&keys.pk), &keys.sk, bytes, Some(&comment), None).unwrap();
+                minisign::sign(Some(&keys.pk), &keys.sk, bytes, Some(comment), None).unwrap();
             STANDARD.encode(signature.to_string())
         }
 
@@ -860,6 +963,7 @@ mod tests {
                 sign(&other_keys, "0.4.1", &package()),
                 sign(&release.keys, "0.4.1", b"another package"),
                 sign(&release.keys, "0.4.0", &package()),
+                sign_with_comment(&release.keys, "timestamp:1\tfile:package", &package()),
                 "damaged".to_string(),
             ] {
                 release.manifest.lock().1 = signature;
