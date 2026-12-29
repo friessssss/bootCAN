@@ -612,6 +612,21 @@ test("a send that works removes the notice about the last one", async () => {
   expect(store().notice).toBeNull();
 });
 
+test("a new trace starts at its end again", async () => {
+  const trace = { recording: true, frameCount: 0, truncated: false, epoch: 1, frames: [] };
+  answer({ start_trace: trace, clear_trace: trace, load_trace: 0, get_trace_frames: [] });
+  for (const restart of [
+    () => store().toggleRecording(),
+    () => store().clearMessages(),
+    () => store().loadTrace("/a.trc"),
+  ]) {
+    useCanStore.setState({ isRecording: false });
+    store().setTraceScrollTop(440);
+    await restart();
+    expect(store().traceScrollTop).toBeNull();
+  }
+});
+
 test("a lost adapter is shown with the reason", async () => {
   const log = vi.spyOn(console, "warn").mockImplementation(() => {});
   await store().initializeBackend();

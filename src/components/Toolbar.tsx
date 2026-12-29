@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { useCanStore, useAnyConnected } from "../stores/canStore";
+import { useEffect, useRef } from "react";
+import { useCanStore, useAnyConnected, type CanState } from "../stores/canStore";
 import { useSetupStore } from "../stores/setupStore";
 import { useUpdateStore } from "../stores/updateStore";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -15,7 +15,7 @@ import {
   SaveIcon,
 } from "./icons";
 
-type ExportFormat = "mcap" | "trc" | "csv";
+type ExportFormat = CanState["exportFormat"];
 
 const EXPORT_FORMATS: { id: ExportFormat; label: string }[] = [
   { id: "mcap", label: "MCAP" },
@@ -30,7 +30,8 @@ export function Toolbar() {
     useCanStore();
   const anyConnected = useAnyConnected();
   const openSetup = useSetupStore((s) => s.openScreen);
-  const [exportFormat, setExportFormat] = useState<ExportFormat>("mcap");
+  const exportFormat = useCanStore((s) => s.exportFormat);
+  const setExportFormat = useCanStore((s) => s.setExportFormat);
 
   const handleExport = async () => {
     if (traceFrameCount === 0 && (isRecording || playbackFrameCount === 0)) return;

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
 import { useCanStore } from "../stores/canStore";
@@ -20,13 +20,16 @@ export function TraceList() {
   const traceTruncated = useCanStore((s) => s.traceTruncated);
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [followTail, setFollowTail] = useState(true);
+  // Kept in the store, because this list goes away with its tab.
+  const setScrollTop = useCanStore((s) => s.setTraceScrollTop);
+  const followTail = useCanStore((s) => s.traceScrollTop === null);
 
   const virtualizer = useVirtualizer({
     count: traceMessages.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT,
     overscan: 20,
+    initialOffset: () => useCanStore.getState().traceScrollTop ?? 0,
   });
 
   // Auto-scroll to the newest frame while following
@@ -40,7 +43,7 @@ export function TraceList() {
     const el = scrollRef.current;
     if (!el) return;
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < ROW_HEIGHT * 3;
-    setFollowTail(atBottom);
+    setScrollTop(atBottom ? null : el.scrollTop);
   };
 
   const netName = (id: string) => nets.find((n) => n.id === id)?.name ?? id;
@@ -125,7 +128,7 @@ export function TraceList() {
         {!followTail && traceMessages.length > 0 && (
           <button
             onClick={() => {
-              setFollowTail(true);
+              setScrollTop(null);
               virtualizer.scrollToIndex(traceMessages.length - 1, { align: "end" });
             }}
             className="sticky bottom-3 left-1/2 -translate-x-1/2 btn btn-secondary text-xs shadow-lg flex items-center gap-1"

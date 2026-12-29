@@ -90,6 +90,10 @@ export interface CanState {
   traceSource: "live" | "file";
   traceNotice: string | null;
 
+  /** Where the user scrolled back to in the trace list. Null follows the newest. */
+  traceScrollTop: number | null;
+  exportFormat: "mcap" | "trc" | "csv";
+
   // Trace playback state
   playbackState: "stopped" | "playing" | "paused";
   playbackSpeed: number;
@@ -131,6 +135,9 @@ export interface CanState {
   toggleRecording: () => Promise<void>;
   stopRecording: () => Promise<void>;
   exportTrace: (filePath: string, format: "trc" | "mcap" | "csv") => Promise<number>;
+
+  setExportFormat: (format: CanState["exportFormat"]) => void;
+  setTraceScrollTop: (top: number | null) => void;
 
   // Trace playback
   loadTrace: (filePath: string) => Promise<number>;
@@ -456,6 +463,8 @@ export const useCanStore = create<CanState>((set, get) => ({
   traceHighWater: 0,
   traceSource: "live",
   traceNotice: null,
+  traceScrollTop: null,
+  exportFormat: "mcap",
   playbackState: "stopped",
   playbackSpeed: 1.0,
   loadedTraceFile: null,
@@ -731,6 +740,7 @@ export const useCanStore = create<CanState>((set, get) => ({
     const status = await invoke<TraceStatus>("clear_trace");
     set({
       traceMessages: [],
+      traceScrollTop: null,
       monitorMessages: new Map<string, MonitorEntry>(),
       expandedRows: new Set<string>(),
       traceEpoch: status.epoch,
@@ -798,6 +808,7 @@ export const useCanStore = create<CanState>((set, get) => ({
       isRecording: true,
       traceEpoch: status.epoch,
       traceMessages: [],
+      traceScrollTop: null,
       traceHighWater: 0,
       traceFrameCount: 0,
       traceTruncated: false,
@@ -842,6 +853,9 @@ export const useCanStore = create<CanState>((set, get) => ({
     }
   },
 
+  setExportFormat: (exportFormat) => set({ exportFormat }),
+  setTraceScrollTop: (traceScrollTop) => set({ traceScrollTop }),
+
   loadTrace: async (filePath: string) => {
     const state = get();
     // Map TRC bus numbers the same way export writes them.
@@ -871,6 +885,7 @@ export const useCanStore = create<CanState>((set, get) => ({
       loadedTraceFile: filePath,
       playbackFrameCount: count,
       traceMessages: traceFrames,
+      traceScrollTop: null,
       traceSource: "file",
     });
     return count;
